@@ -1,0 +1,7256 @@
+---
+title: "Greenhouse experiment"
+author: "Chris Khumalo (1808714)"
+date: "2026-08-16"
+output: html_document
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 6,
+  dpi = 300
+)
+```
+
+# Greenhouse Experiment
+
+## Chapter 2: Comparative analysis of water-use strategies under variable water supply
+
+This R Markdown document contains the complete statistical analysis and visualisation workflow for the greenhouse drought experiment. The analysis examines species differences in water-use strategies, stomatal regulation, transpiration, FTSW dynamics, biomass allocation and water requirements.
+
+The four species examined were *Combretum erythrophyllum*, *Searsia lancea*, *Searsia pendulina* and *Tamarix usneoides*.
+
+# 1. Packages
+
+```{r packages}
+required_packages <- c(
+  "tidyverse",
+  "lubridate",
+  "lme4",
+  "lmerTest",
+  "emmeans",
+  "rstatix",
+  "FSA",
+  "multcompView",
+  "multcomp",
+  "performance",
+  "ggpubr",
+  "readxl",
+  "openxlsx",
+  "janitor",
+  "segmented",
+  "broom",
+  "fuzzyjoin",
+  "rcompanion",
+  "scales"
+)
+
+installed <- rownames(installed.packages())
+
+for (pkg in required_packages) {
+  if (!pkg %in% installed) {
+    install.packages(pkg, dependencies = TRUE)
+  }
+}
+
+invisible(
+  lapply(
+    required_packages,
+    library,
+    character.only = TRUE
+  )
+)
+```
+
+# 2. Working directory
+
+```{r working-directory}
+setwd(
+  "C:/Users/thabo/OneDrive/Chris MSc/Data analysis/MSc Xylem Vulnerability Curves/Raw data"
+)
+
+getwd()
+```
+
+# 3. Import and clean raw data
+
+## 3.1 Greenhouse data
+
+```{r import-greenhouse}
+greenhouse_data <- read_delim(
+  "Greenhouse_Experiment.csv",
+  delim = ";",
+  locale = locale(decimal_mark = ",")
+) %>%
+  rename_with(~ gsub("\\s+", "_", .x)) %>%
+  rename_with(~ gsub("_$", "", .x)) %>%
+  janitor::clean_names()
+
+glimpse(greenhouse_data)
+```
+
+## 3.2 Outdoor weather data
+
+```{r import-weather}
+weather_data <- read_delim(
+  "202511A.csv",
+  delim = ";",
+  locale = locale(decimal_mark = "."),
+  trim_ws = TRUE
+) %>%
+  janitor::clean_names() %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%Y/%m/%d %H:%M"
+    ),
+    outdoor_temperature_c = as.numeric(outdoor_temperature_c),
+    outdoor_humidity_percent = as.numeric(outdoor_humidity_percent),
+    dew_point_c = as.numeric(dew_point_c),
+    wind_chill_c = as.numeric(wind_chill_c),
+    heat_index_c = as.numeric(heat_index_c),
+    abs_pressure_hpa = as.numeric(abs_pressure_hpa),
+    rel_pressure_hpa = as.numeric(rel_pressure_hpa),
+    wind_m_s = as.numeric(wind_m_s),
+    gust_m_s = as.numeric(gust_m_s),
+    wind_direction_deg = as.numeric(wind_direction_deg),
+    uvi = as.numeric(uvi),
+    solar_rad_w_m2 = as.numeric(solar_rad_w_m2),
+    rain_event_mm = as.numeric(rain_event_mm),
+    hour_rain_mm = as.numeric(hour_rain_mm),
+    daily_rain_mm = as.numeric(daily_rain_mm),
+    weekly_rain_mm = as.numeric(weekly_rain_mm),
+    monthly_rain_mm = as.numeric(monthly_rain_mm)
+  )
+```
+
+## 3.3 Radiation data
+
+```{r import-radiation}
+radiation_data <- read_delim(
+  "2025Radiation.csv",
+  delim = ";",
+  locale = locale(decimal_mark = ",")
+) %>%
+  janitor::clean_names() %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%d-%m-%Y %H:%M:%S"
+    ),
+    radiation_w_m2 = as.numeric(radiation_w_m2),
+    radiation_sum_j_cm2 = as.numeric(radiation_sum_j_cm2)
+  )
+```
+
+## 3.4 Greenhouse PRIVA data
+
+```{r import-priva}
+rh_and_temp_data <- read_delim(
+  "202511priva.csv",
+  delim = ";",
+  locale = locale(decimal_mark = "."),
+  trim_ws = TRUE
+) %>%
+  janitor::clean_names() %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%d-%m-%Y %H:%M:%S"
+    ),
+    mean_grh_temp = as.numeric(mean_grh_temp),
+    mean_rh = as.numeric(mean_rh)
+  )
+```
+
+# 4. Derived variables
+
+## 4.1 Vapour pressure deficit
+
+```{r calculate-vpd}
+weather_data <- weather_data %>%
+  mutate(
+    svp = 0.6108 *
+      exp(
+        (17.27 * outdoor_temperature_c) /
+          (outdoor_temperature_c + 237.3)
+      ),
+    vpd = svp *
+      (1 - outdoor_humidity_percent / 100)
+  )
+
+rh_and_temp_data <- rh_and_temp_data %>%
+  mutate(
+    svp = 0.6108 *
+      exp(
+        (17.27 * mean_grh_temp) /
+          (mean_grh_temp + 237.3)
+      ),
+    vpd = svp *
+      (1 - mean_rh / 100)
+  )
+```
+
+## 4.2 Stomatal conductance and transpiration
+
+```{r derived-greenhouse}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  arrange(date) %>%
+  mutate(
+    initial_mass = first(mass),
+
+    transpiration_rate = case_when(
+      treatment == "drought" ~ lag(mass) - mass,
+      treatment == "control" ~ initial_mass - mass,
+      TRUE ~ NA_real_
+    ),
+
+    mean_gs = rowMeans(
+      cbind(gs1, gs2, gs3),
+      na.rm = TRUE
+    )
+  ) %>%
+  ungroup()
+```
+
+### Exclusion of physiologically implausible gs values
+
+```{r filter-gs}
+greenhouse_data <- greenhouse_data %>%
+  filter(
+    mean_gs <= 600 |
+      is.na(mean_gs)
+  )
+```
+
+## 4.3 Fraction of transpirable soil water
+
+```{r calculate-ftsw}
+drought_only <- greenhouse_data %>%
+  dplyr::filter(treatment == "drought") %>%
+  dplyr::group_by(species, individual) %>%
+  dplyr::mutate(
+    
+    # Maximum mass = field capacity
+    field_capacity = max(
+      mass,
+      na.rm = TRUE
+    ),
+    
+    # Minimum mass = dry mass
+    dry_mass = min(
+      mass,
+      na.rm = TRUE
+    ),
+    
+    # Fraction of transpirable soil water
+    ftsw = dplyr::if_else(
+      field_capacity > dry_mass,
+      (mass - dry_mass) / (field_capacity - dry_mass),
+      NA_real_
+    )
+    
+  ) %>%
+  dplyr::ungroup()
+
+greenhouse_data <- greenhouse_data %>%
+  dplyr::left_join(
+    
+    drought_only %>%
+      dplyr::select(
+        individual,
+        date,
+        ftsw
+      ),
+    
+    by = c(
+      "individual",
+      "date"
+    )
+  )
+```
+
+## 4.4 Species labels and experimental day
+
+```{r species-labels}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    ),
+
+    day_num = as.numeric(
+      date - min(
+        date,
+        na.rm = TRUE
+      )
+    )
+  )
+```
+
+# 5. Diurnal and daily trends
+
+## 5.1 Mass over time
+
+```{r mass-over-time}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = date,
+    y = mass,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  facet_wrap(~ species, scales = "fixed") +
+  scale_y_continuous(
+    limits = c(0, 4500)
+  ) +
+  labs(
+    title = "Mass Over Time by Treatment",
+    x = "Date",
+    y = "Mass (g)",
+    color = "Treatment"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      ),
+    legend.position = "top"
+  )
+```
+
+## 5.2 Raw stomatal conductance
+
+```{r raw-gs}
+ggplot(
+  greenhouse_data,
+  aes(x = date)
+) +
+  geom_point(
+    aes(y = gs1, color = "gs1"),
+    size = 2
+  ) +
+  geom_point(
+    aes(y = gs2, color = "gs2"),
+    size = 2
+  ) +
+  geom_point(
+    aes(y = gs3, color = "gs3"),
+    size = 2
+  ) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  labs(
+    title = "Stomatal Conductance Over Time (Raw Leaves)",
+    x = "Date",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    ),
+    color = "Leaf"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      ),
+    legend.position = "top"
+  )
+```
+
+## 5.3 Individual transpiration rate
+
+```{r individual-transpiration}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = date,
+    y = transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(size = 2) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 500),
+    breaks = seq(0, 500, 100)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "TR (g day\u207b\u00b9)",
+    color = "Treatment"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      color = "black",
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top"
+  )
+```
+
+## 5.4 Species-level transpiration rate
+
+```{r species-transpiration}
+tr_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    date
+  ) %>%
+  summarise(
+    mean_tr = mean(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    se_tr = sd(
+      transpiration_rate,
+      na.rm = TRUE
+    ) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    )
+  )
+
+ggplot(
+  tr_summary,
+  aes(
+    x = date,
+    y = mean_tr,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_tr - se_tr,
+      ymax = mean_tr + se_tr
+    ),
+    width = 0.2
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 300),
+    breaks = seq(0, 300, 50)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    breaks = c(
+      "control",
+      "drought"
+    ),
+    values = c(
+      "control" = "steelblue",
+      "drought" = "red"
+    ),
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Date",
+    y = "TR (g day\u207b\u00b9)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      color = "black",
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## 5.5 Species-level stomatal conductance
+
+```{r species-gs}
+gs_species_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    date
+  ) %>%
+  summarise(
+    mean_gs = mean(
+      mean_gs,
+      na.rm = TRUE
+    ),
+    se_gs = sd(
+      mean_gs,
+      na.rm = TRUE
+    ) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    )
+  )
+
+ggplot(
+  gs_species_summary,
+  aes(
+    x = date,
+    y = mean_gs,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_gs - se_gs,
+      ymax = mean_gs + se_gs
+    ),
+    width = 0.2
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 600)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    breaks = c(
+      "control",
+      "drought"
+    ),
+    values = c(
+      "control" = "steelblue",
+      "drought" = "red"
+    ),
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Date",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      color = "black",
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    ),
+    axis.ticks.length = unit(
+      0.25,
+      "cm"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+# 6. FTSW dynamics
+
+```{r ftsw-summary}
+ftsw_summary <- greenhouse_data %>%
+  filter(treatment == "drought") %>%
+  group_by(
+    species_facet = str_to_sentence(species),
+    date
+  ) %>%
+  summarise(
+    mean_ftsw = mean(
+      ftsw,
+      na.rm = TRUE
+    ),
+    se_ftsw = sd(
+      ftsw,
+      na.rm = TRUE
+    ) / sqrt(n()),
+    .groups = "drop"
+  )
+```
+
+## Individual FTSW trajectories
+
+```{r individual-ftsw}
+ggplot(
+  greenhouse_data %>%
+    filter(treatment == "drought"),
+  aes(
+    x = date,
+    y = ftsw,
+    color = individual,
+    group = individual
+  )
+) +
+  geom_point(size = 3) +
+  geom_line(linewidth = 1) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "FTSW Over Time for Drought Pots",
+    x = "Date",
+    y = "FTSW",
+    color = "Individual"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      )
+  )
+```
+
+## Species-level FTSW
+
+```{r species-ftsw}
+ggplot(
+  ftsw_summary,
+  aes(
+    x = date,
+    y = mean_ftsw
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_ftsw - se_ftsw,
+      ymax = mean_ftsw + se_ftsw
+    ),
+    width = 0.2
+  ) +
+  geom_line(
+    aes(group = 1),
+    linewidth = 1
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "FTSW"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(
+      face = "italic"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    axis.line = element_line(
+      color = "black"
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    )
+  )
+```
+
+# 7. Drought threshold relative to control
+
+```{r drought-threshold}
+latest_date <- max(
+  greenhouse_data$date,
+  na.rm = TRUE
+)
+
+comparison_today <- greenhouse_data %>%
+  filter(date == latest_date) %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    mean_TR = mean(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    mean_GS = mean(
+      mean_gs,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = treatment,
+    values_from = c(
+      mean_TR,
+      mean_GS
+    )
+  ) %>%
+  rename(
+    control_TR = mean_TR_control,
+    drought_TR = mean_TR_drought,
+    control_GS = mean_GS_control,
+    drought_GS = mean_GS_drought
+  ) %>%
+  mutate(
+    TR_below_20pct =
+      ifelse(
+        !is.na(drought_TR) &
+          !is.na(control_TR),
+        drought_TR <
+          0.2 * control_TR,
+        NA
+      ),
+
+    GS_below_20pct =
+      ifelse(
+        !is.na(drought_GS) &
+          !is.na(control_GS),
+        drought_GS <
+          0.2 * control_GS,
+        NA
+      )
+  )
+
+comparison_today
+```
+
+# 8. Environmental conditions
+
+## 8.1 Merge indoor and outdoor environmental data
+
+```{r environmental-merge}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    datetime = as.POSIXct(
+      paste(
+        date,
+        gs_time
+      ),
+      format = "%Y-%m-%d %H:%M:%S"
+    )
+  )
+
+greenhouse_env <- fuzzy_left_join(
+  greenhouse_data,
+  rh_and_temp_data,
+  by = c(
+    "datetime" = "time"
+  ),
+  match_fun = function(x, y) {
+    abs(
+      difftime(
+        x,
+        y,
+        units = "mins"
+      )
+    ) <= 15
+  }
+) %>%
+  rename(
+    temp_in = mean_grh_temp,
+    rh_in = mean_rh,
+    svp_in = svp,
+    vpd_in = vpd
+  )
+
+greenhouse_env <- fuzzy_left_join(
+  greenhouse_env,
+  weather_data,
+  by = c(
+    "datetime" = "time"
+  ),
+  match_fun = function(x, y) {
+    abs(
+      difftime(
+        x,
+        y,
+        units = "mins"
+      )
+    ) <= 15
+  }
+) %>%
+  rename(
+    temp_out = outdoor_temperature_c,
+    rh_out = outdoor_humidity_percent,
+    svp_out = svp,
+    vpd_out = vpd,
+    solar = solar_rad_w_m2
+  )
+```
+
+## 8.2 Indoor versus outdoor predictors of gs
+
+```{r environmental-models}
+glm_gs_in <- glm(
+  mean_gs ~
+    temp_in +
+    vpd_in +
+    solar +
+    treatment +
+    species,
+  data = greenhouse_env,
+  family = gaussian()
+)
+
+glm_gs_out <- glm(
+  mean_gs ~
+    temp_out +
+    vpd_out +
+    solar +
+    treatment +
+    species,
+  data = greenhouse_env,
+  family = gaussian()
+)
+
+AIC(
+  glm_gs_in,
+  glm_gs_out
+)
+```
+
+## 8.3 Climatic conditions during experiment
+
+```{r climate-summary}
+priva_plot <- rh_and_temp_data %>%
+  filter(
+    time >= as.POSIXct(
+      "2025-11-06"
+    ) &
+      time <= as.POSIXct(
+        "2025-11-26"
+      )
+  ) %>%
+  mutate(
+    date = as.Date(time)
+  )
+
+priva_summary <- priva_plot %>%
+  summarise(
+    temp_min = min(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_max = max(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_mean = mean(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_sd = sd(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+
+    rh_min = min(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_max = max(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_mean = mean(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_sd = sd(
+      mean_rh,
+      na.rm = TRUE
+    ),
+
+    vpd_min = min(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_max = max(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_mean = mean(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_sd = sd(
+      vpd,
+      na.rm = TRUE
+    )
+  )
+
+priva_summary
+```
+
+## VPD model
+
+```{r vpd-model}
+glm_vpd <- glm(
+  vpd ~ mean_grh_temp + mean_rh,
+  data = priva_plot,
+  family = gaussian()
+)
+
+summary(glm_vpd)
+```
+
+## Radiation summary
+
+```{r radiation-summary}
+radiation_summary <- radiation_data %>%
+  mutate(
+    date = as.Date(time)
+  ) %>%
+  filter(
+    date >= as.Date("2025-11-06") &
+      date <= as.Date("2025-11-25")
+  ) %>%
+  summarise(
+    min_radiation = min(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    max_radiation = max(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    mean_radiation = mean(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    median_radiation = median(
+      radiation_w_m2,
+      na.rm = TRUE
+    )
+  )
+
+radiation_summary
+```
+
+## Environmental conditions figure
+
+```{r environmental-figure}
+priva_plot_joined <- priva_plot %>%
+  dplyr::left_join(
+    radiation_data %>%
+      dplyr::select(
+        time,
+        radiation_w_m2
+      ),
+    by = "time"
+  )
+
+priva_plot_long <- priva_plot_joined %>%
+  dplyr::select(
+    time,
+    mean_grh_temp,
+    mean_rh,
+    vpd,
+    radiation_w_m2
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -time,
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  dplyr::mutate(
+    variable = dplyr::recode(
+      variable,
+      mean_grh_temp = "Temperature (°C)",
+      mean_rh = "RH (%)",
+      vpd = "VPD (kPa)",
+      radiation_w_m2 = "Solar Radiation (W m⁻²)"
+    )
+  )
+
+ggplot(
+  priva_plot_long,
+  aes(
+    x = time,
+    y = value,
+    color = variable
+  )
+) +
+  geom_line(linewidth = 1) +
+  facet_grid(
+    variable ~ .,
+    scales = "free"
+  ) +
+  scale_x_datetime(
+    date_breaks = "1 day",
+    date_labels = "%d/%m",
+    limits = as.POSIXct(
+      c(
+        "2025-11-06 00:00:00",
+        "2025-11-25 23:59:59"
+      )
+    ),
+    expand = c(0, 0)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "Date",
+    y = "Value",
+    color = "Variable"
+  )
+```
+
+# 9. Normality checks and transformations
+
+```{r normality-gs}
+shapiro.test(
+  greenhouse_data$mean_gs
+)
+
+greenhouse_data %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_p =
+      shapiro.test(mean_gs)$p.value,
+    .groups = "drop"
+  )
+
+greenhouse_data %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    shapiro_p =
+      shapiro.test(mean_gs)$p.value,
+    .groups = "drop"
+  )
+```
+
+## Transformations
+
+```{r gs-transformations}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    log_gs = log(
+      mean_gs + 1
+    ),
+    sqrt_gs = sqrt(
+      mean_gs
+    ),
+    rec_gs = 1 / (
+      mean_gs + 1
+    )
+  )
+```
+
+```{r transformation-tests}
+shapiro_by_group <- function(
+    df,
+    variable,
+    group_vars = NULL
+) {
+
+  if (!is.null(group_vars)) {
+
+    df %>%
+      group_by(
+        across(
+          all_of(group_vars)
+        )
+      ) %>%
+      summarise(
+        shapiro_p =
+          shapiro.test(
+            .data[[variable]]
+          )$p.value,
+        .groups = "drop"
+      )
+
+  } else {
+
+    shapiro.test(
+      df[[variable]]
+    )$p.value
+
+  }
+}
+
+shapiro_by_group(
+  greenhouse_data,
+  "log_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "sqrt_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "rec_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "log_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "sqrt_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "rec_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+```
+
+```{r gs-distribution}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = log_gs,
+    fill = treatment
+  )
+) +
+  geom_histogram(
+    bins = 20,
+    alpha = 0.6,
+    position = "identity"
+  ) +
+  facet_wrap(~ species) +
+  labs(
+    title =
+      "Distribution of log-transformed mean gs",
+    x = "Log-transformed gs",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+# 10. Repeated-measures mixed models
+
+The individual plant was included as a random effect to account for repeated measurements from the same plant over time.
+
+```{r mixed-models}
+gs_model_log <- lmer(
+  log_gs ~
+    treatment * species +
+    (1 | individual),
+  data = greenhouse_data
+)
+
+anova(
+  gs_model_log
+)
+
+summary(
+  gs_model_log
+)
+```
+
+```{r transpiration-mixed-model}
+tr_model <- lmer(
+  transpiration_rate ~
+    treatment * species +
+    (1 | individual),
+  data = greenhouse_data
+)
+
+anova(
+  tr_model
+)
+
+summary(
+  tr_model
+)
+```
+
+# 11. Correlations with environmental variables
+
+## 11.1 Daily VPD
+
+```{r daily-vpd}
+daily_vpd <- rh_and_temp_data %>%
+  mutate(
+    date = as.Date(time)
+  ) %>%
+  group_by(date) %>%
+  summarise(
+    mean_vpd = mean(
+      vpd,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+greenhouse_data <- greenhouse_data %>%
+  left_join(
+    daily_vpd,
+    by = "date"
+  )
+```
+
+## 11.2 Daily solar radiation
+
+```{r daily-radiation}
+radiation_daily <- radiation_data %>%
+  mutate(
+    time = as.POSIXct(time),
+    date = as.Date(time)
+  ) %>%
+  group_by(date) %>%
+  summarise(
+    daily_avg_radiation =
+      mean(
+        radiation_w_m2,
+        na.rm = TRUE
+      ),
+    .groups = "drop"
+  )
+
+greenhouse_data <- greenhouse_data %>%
+  left_join(
+    radiation_daily,
+    by = "date"
+  )
+```
+
+## 11.3 gs versus VPD
+
+```{r spearman-gs-vpd}
+spearman_results <- greenhouse_data %>%
+  group_by(
+    species_facet,
+    treatment
+  ) %>%
+  summarise(
+    rho = cor(
+      mean_gs,
+      mean_vpd,
+      method = "spearman",
+      use = "complete.obs"
+    ),
+
+    p_value = cor.test(
+      mean_gs,
+      mean_vpd,
+      method = "spearman"
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+spearman_results
+```
+
+```{r gs-vpd-figure}
+rho_labels <- spearman_results %>%
+  group_by(species_facet) %>%
+  mutate(
+    y_base =
+      max(
+        greenhouse_data$mean_gs,
+        na.rm = TRUE
+      ) * 1.05,
+
+    y_pos =
+      y_base +
+      row_number() *
+      0.12 *
+      max(
+        greenhouse_data$mean_gs,
+        na.rm = TRUE
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho, 2)
+      )
+  ) %>%
+  ungroup()
+
+ggplot(
+  greenhouse_data,
+  aes(
+    x = mean_vpd,
+    y = mean_gs,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  geom_text(
+    data = rho_labels,
+    aes(
+      x = min(
+        greenhouse_data$mean_vpd,
+        na.rm = TRUE
+      ),
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = "Vapor Pressure Deficit (kPa)",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## 11.4 Transpiration versus VPD
+
+```{r spearman-tr-vpd}
+spearman_tr <- greenhouse_data %>%
+  group_by(
+    species_facet,
+    treatment
+  ) %>%
+  summarise(
+    rho = cor(
+      transpiration_rate,
+      mean_vpd,
+      method = "spearman",
+      use = "complete.obs"
+    ),
+
+    p_value = cor.test(
+      transpiration_rate,
+      mean_vpd,
+      method = "spearman",
+      exact = FALSE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+spearman_tr
+```
+
+```{r tr-vpd-figure}
+label_df <- spearman_tr %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          mean_vpd,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          mean_vpd,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.02 *
+      (x_max - x_min),
+
+    y_pos =
+      case_when(
+        treatment == "control" ~ 280,
+        treatment == "drought" ~ 250
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho, 2)
+      )
+  )
+
+ggplot(
+  greenhouse_data,
+  aes(
+    x = mean_vpd,
+    y = transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_df,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = "Vapor Pressure Deficit (kPa)",
+    y = "Transpiration Rate (g day⁻¹)"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 300)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+# 12. Solar radiation relationships
+
+```{r radiation-normality}
+radiation <- radiation_data$radiation_w_m2
+
+set.seed(123)
+
+radiation_sample <- sample(
+  radiation,
+  min(
+    5000,
+    length(radiation)
+  )
+)
+
+shapiro.test(
+  radiation_sample
+)
+
+shapiro.test(
+  log(
+    radiation_sample + 1
+  )
+)
+
+shapiro.test(
+  1 / (
+    radiation_sample + 1
+  )
+)
+
+shapiro.test(
+  sqrt(
+    radiation_sample
+  )
+)
+```
+
+## gs and TR versus solar radiation
+
+```{r spearman-radiation}
+spearman_rad <- greenhouse_data %>%
+  group_by(
+    species_facet,
+    treatment
+  ) %>%
+  summarise(
+    rho_TR = cor(
+      transpiration_rate,
+      daily_avg_radiation,
+      method = "spearman",
+      use = "complete.obs"
+    ),
+
+    p_TR = cor.test(
+      transpiration_rate,
+      daily_avg_radiation,
+      method = "spearman"
+    )$p.value,
+
+    rho_gs = cor(
+      mean_gs,
+      daily_avg_radiation,
+      method = "spearman",
+      use = "complete.obs"
+    ),
+
+    p_gs = cor.test(
+      mean_gs,
+      daily_avg_radiation,
+      method = "spearman"
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+spearman_rad
+```
+
+```{r radiation-labels}
+label_TR <- spearman_rad %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        y_max = max(
+          transpiration_rate,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.03 *
+      (x_max - x_min),
+
+    y_pos =
+      ifelse(
+        treatment == "control",
+        280,
+        240
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho_TR, 2)
+      )
+  )
+
+label_gs <- spearman_rad %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        y_max = max(
+          mean_gs,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.03 *
+      (x_max - x_min),
+
+    y_pos =
+      ifelse(
+        treatment == "control",
+        y_max * 0.9,
+        y_max * 0.8
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho_gs, 2)
+      )
+  )
+```
+
+```{r radiation-tr-figure}
+ggplot(
+  greenhouse_data,
+  aes(
+    daily_avg_radiation,
+    transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.25,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_TR,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = expression(
+      "Daily average solar radiation (W m"^{-2}*")"
+    ),
+    y = "Transpiration rate (g day⁻¹)"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 300)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+```{r radiation-gs-figure}
+ggplot(
+  greenhouse_data,
+  aes(
+    daily_avg_radiation,
+    mean_gs,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.25,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_gs,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = expression(
+      "Daily average solar radiation (W m"^{-2}*")"
+    ),
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+  coord_cartesian(
+    ylim = c(0, 600)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## Environmental predictors of gs and transpiration
+
+```{r environmental-glms}
+gs_model <- glm(
+  mean_gs ~
+    mean_vpd +
+    daily_avg_radiation +
+    species_facet *
+    treatment,
+  data = greenhouse_data,
+  family = gaussian()
+)
+
+summary(gs_model)
+
+tidy(
+  gs_model,
+  conf.int = TRUE
+)
+```
+
+```{r transpiration-glm}
+tr_glm <- glm(
+  transpiration_rate ~
+    mean_vpd +
+    daily_avg_radiation +
+    species_facet *
+    treatment,
+  data = greenhouse_data,
+  family = gaussian()
+)
+
+summary(tr_glm)
+
+tidy(
+  tr_glm,
+  conf.int = TRUE
+)
+```
+
+# 13. FTSW decay constants
+
+## 13.1 Normality
+
+```{r ftsw-normality}
+drought_data <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  )
+
+shapiro_results <- drought_data %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_raw =
+      shapiro.test(ftsw)$p.value,
+
+    shapiro_log =
+      shapiro.test(
+        log(ftsw + 0.001)
+      )$p.value,
+
+    shapiro_sqrt =
+      shapiro.test(
+        sqrt(ftsw)
+      )$p.value,
+
+    shapiro_recip =
+      shapiro.test(
+        1 / (ftsw + 0.001)
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+shapiro_results
+```
+
+## 13.2 Species-specific decay models
+
+```{r ftsw-nls}
+ftsw_models <- greenhouse_data %>%
+  dplyr::filter(
+    !is.na(ftsw)
+  ) %>%
+  dplyr::group_by(
+    species
+  ) %>%
+  dplyr::group_modify(
+    ~ {
+      
+      model <- nls(
+        ftsw ~ exp(-k * day_num),
+        data = .x,
+        start = list(
+          k = 0.1
+        )
+      )
+      
+      tibble::tibble(
+        model = list(model)
+      )
+    }
+  )
+
+steepness <- ftsw_models %>%
+  dplyr::mutate(
+    params = purrr::map(
+      model,
+      broom::tidy
+    )
+  ) %>%
+  tidyr::unnest(
+    params
+  ) %>%
+  dplyr::filter(
+    term == "k"
+  ) %>%
+  dplyr::select(
+    species,
+    estimate,
+    std.error,
+    statistic,
+    p.value
+  )
+
+
+# View results
+steepness
+```
+
+## 13.3 Pairwise comparisons of k
+
+```{r pairwise-k}
+pairs_k <- expand.grid(
+  steepness$species,
+  steepness$species
+) %>%
+  setNames(
+    c(
+      "species1",
+      "species2"
+    )
+  ) %>%
+  dplyr::filter(
+    species1 != species2
+  )
+
+k_pairwise_results <- pairs_k %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    
+    k1 = steepness$estimate[
+      steepness$species == species1
+    ],
+    
+    se1 = steepness$std.error[
+      steepness$species == species1
+    ],
+    
+    k2 = steepness$estimate[
+      steepness$species == species2
+    ],
+    
+    se2 = steepness$std.error[
+      steepness$species == species2
+    ],
+    
+    z = (k1 - k2) /
+      sqrt(
+        se1^2 + se2^2
+      ),
+    
+    p.value = 2 * (
+      1 - pnorm(abs(z))
+    )
+    
+  ) %>%
+  dplyr::ungroup() %>%
+  
+  # IMPORTANT: explicitly use dplyr::select()
+  dplyr::select(
+    species1,
+    species2,
+    z,
+    p.value
+  ) %>%
+  
+  dplyr::mutate(
+    p_adj_bonferroni = p.adjust(
+      p.value,
+      method = "bonferroni"
+    )
+  )
+
+
+# View results
+k_pairwise_results
+```
+
+## 13.4 FTSW decline figure
+
+```{r ftsw-labels}
+ftsw_labels <- steepness %>%
+  mutate(
+    species_facet =
+      str_to_sentence(
+        species
+      ),
+
+    label =
+      paste0(
+        "italic(k) == ",
+        round(
+          estimate,
+          3
+        )
+      ),
+
+    y_pos = 0.375
+  )
+
+ftsw_labels
+```
+
+```{r ftsw-decay-figure}
+ggplot(
+  ftsw_summary,
+  aes(
+    x = date,
+    y = mean_ftsw
+  )
+) +
+  geom_point(
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_ftsw - se_ftsw,
+      ymax = mean_ftsw + se_ftsw
+    ),
+    width = 0.2
+  ) +
+  geom_line(
+    aes(group = 1),
+    linewidth = 1
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  geom_text(
+    data = ftsw_labels,
+    aes(
+      x = min(
+        ftsw_summary$date,
+        na.rm = TRUE
+      ),
+      y = y_pos,
+      label = label
+    ),
+    parse = TRUE,
+    hjust = 0,
+    size = 4
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "FTSW"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(
+      face = "italic"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    axis.line = element_line(
+      color = "black"
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    )
+  )
+```
+
+# 14. FTSW thresholds
+
+## 14.1 Segmented-regression function
+
+```{r ftsw-threshold-function}
+calculate_ftsw_tcrit <- function(
+    df,
+    ntr_col = "NTR_max"
+) {
+
+  df <- df %>%
+    filter(
+      !is.na(
+        .data[[ntr_col]]
+      ),
+      !is.na(ftsw)
+    )
+
+  if (
+    nrow(df) == 0
+  ) {
+    return(
+      data.frame(
+        FTSW_tcrit = NA_real_
+      )
+    )
+  }
+
+  lm_fit <- lm(
+    as.formula(
+      paste(
+        ntr_col,
+        "~ ftsw"
+      )
+    ),
+    data = df
+  )
+
+  seg_fit <- try(
+    segmented(
+      lm_fit,
+      seg.Z = ~ ftsw,
+      psi = 0.5
+    ),
+    silent = TRUE
+  )
+
+  if (
+    inherits(
+      seg_fit,
+      "try-error"
+    )
+  ) {
+    return(
+      data.frame(
+        FTSW_tcrit = NA_real_
+      )
+    )
+  }
+
+  data.frame(
+    FTSW_tcrit =
+      seg_fit$psi[2]
+  )
+}
+```
+
+# 15. Transpiration-based FTSWt
+
+```{r ntr}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  mutate(
+    NTR_max =
+      transpiration_rate /
+      max(
+        transpiration_rate,
+        na.rm = TRUE
+      )
+  ) %>%
+  ungroup()
+```
+
+```{r ntr-summary}
+ntr_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    ftsw
+  ) %>%
+  summarise(
+    mean_NTR =
+      mean(
+        NTR_max,
+        na.rm = TRUE
+      ),
+    .groups = "drop"
+  )
+
+ggplot(
+  ntr_summary,
+  aes(
+    x = ftsw,
+    y = mean_NTR,
+    color = treatment
+  )
+) +
+  geom_line(
+    linewidth = 1.2
+  ) +
+  geom_point(size = 2) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  labs(
+    x = "Fraction of Transpirable Soil Water (FTSW)",
+    y = "Normalized Transpiration Rate (NTR)",
+    color = "Treatment"
+  ) +
+  theme_minimal(base_size = 14)
+```
+
+## Individual FTSWt
+
+```{r tr-ftsw-threshold}
+ftsw_tcrit_indiv <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  ) %>%
+  group_by(
+    species_facet =
+      str_to_sentence(species),
+    individual
+  ) %>%
+  group_modify(
+    ~ calculate_ftsw_tcrit(.x)
+  ) %>%
+  ungroup()
+
+ftsw_tcrit_indiv
+```
+
+## Species means
+
+```{r tr-ftsw-means}
+ftsw_mean <- ftsw_tcrit_indiv %>%
+  filter(
+    !is.na(FTSW_tcrit),
+    FTSW_tcrit > 0.10,
+    FTSW_tcrit < 0.90
+  ) %>%
+  group_by(
+    species_facet
+  ) %>%
+  summarise(
+    FTSW_tcrit_mean =
+      mean(
+        FTSW_tcrit,
+        na.rm = TRUE
+      ),
+
+    sd_FTSWt =
+      sd(
+        FTSW_tcrit,
+        na.rm = TRUE
+      ),
+
+    n = n(),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    type = "FTSWt"
+  )
+
+ftsw_mean
+```
+
+## Transpiration-based FTSWt figure
+
+```{r tr-ftsw-figure}
+plot_lines_tr <- ftsw_mean %>%
+  rowwise() %>%
+  mutate(
+    ftsw_values =
+      list(
+        seq(
+          1,
+          0,
+          length.out = 200
+        )
+      ),
+
+    NTR_line =
+      list({
+
+        FTSW_crit <-
+          FTSW_tcrit_mean
+
+        x <-
+          seq(
+            1,
+            0,
+            length.out = 200
+          )
+
+        slope_after <-
+          -1 / FTSW_crit
+
+        y <-
+          ifelse(
+            x >= FTSW_crit,
+            1,
+            1 +
+              slope_after *
+              (
+                FTSW_crit - x
+              )
+          )
+
+        y[y < 0] <- 0
+
+        y
+      })
+  ) %>%
+  unnest(
+    c(
+      ftsw_values,
+      NTR_line
+    )
+  )
+
+ggplot() +
+  geom_point(
+    data =
+      greenhouse_data %>%
+      filter(
+        treatment == "drought"
+      ),
+    aes(
+      x = ftsw,
+      y = NTR_max
+    ),
+    alpha = 0.6,
+    size = 2
+  ) +
+  geom_line(
+    data = plot_lines_tr,
+    aes(
+      x = ftsw_values,
+      y = NTR_line
+    ),
+    linewidth = 1.2
+  ) +
+  geom_vline(
+    data = ftsw_mean,
+    aes(
+      xintercept =
+        FTSW_tcrit_mean,
+      linetype = type
+    ),
+    linewidth = 0.8
+  ) +
+  scale_linetype_manual(
+    name = "",
+    values = c(
+      FTSWt = "dashed"
+    )
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_reverse() +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "FTSW",
+    y = "NTR"
+  )
+```
+
+## Statistical comparison
+
+```{r tr-ftsw-stats}
+kruskal_ftsw_tr <-
+  kruskal.test(
+    FTSW_tcrit ~ species_facet,
+    data = ftsw_tcrit_indiv
+  )
+
+kruskal_ftsw_tr
+```
+
+```{r tr-ftsw-dunn}
+dunn_ftsw_tr <-
+  dunnTest(
+    FTSW_tcrit ~ species_facet,
+    data = ftsw_tcrit_indiv,
+    method = "bonferroni"
+  )
+
+dunn_ftsw_tr
+```
+
+# 16. Stomatal-conductance-based FTSWt
+
+```{r ngs}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual
+  ) %>%
+  mutate(
+    Ngs_max =
+      mean_gs /
+      max(
+        mean_gs,
+        na.rm = TRUE
+      )
+  ) %>%
+  ungroup()
+```
+
+```{r gs-threshold-function}
+calculate_gs_tcrit <- function(
+    df,
+    ntr_col = "Ngs_max"
+) {
+
+  df <- df %>%
+    filter(
+      !is.na(
+        .data[[ntr_col]]
+      ),
+      !is.na(ftsw)
+    )
+
+  if (
+    nrow(df) == 0
+  ) {
+    return(
+      data.frame(
+        gs_tcrit = NA_real_
+      )
+    )
+  }
+
+  lm_fit <- lm(
+    as.formula(
+      paste(
+        ntr_col,
+        "~ ftsw"
+      )
+    ),
+    data = df
+  )
+
+  seg_fit <- try(
+    segmented(
+      lm_fit,
+      seg.Z = ~ ftsw,
+      psi = 0.5
+    ),
+    silent = TRUE
+  )
+
+  if (
+    inherits(
+      seg_fit,
+      "try-error"
+    )
+  ) {
+    return(
+      data.frame(
+        gs_tcrit = NA_real_
+      )
+    )
+  }
+
+  data.frame(
+    gs_tcrit =
+      seg_fit$psi[2]
+  )
+}
+```
+
+```{r gs-ftsw-threshold}
+gs_tcrit_indiv <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  ) %>%
+  group_by(
+    species,
+    individual
+  ) %>%
+  group_modify(
+    ~ calculate_gs_tcrit(
+      .x,
+      ntr_col = "Ngs_max"
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    species_facet =
+      str_to_sentence(species)
+  )
+
+gs_tcrit_indiv
+```
+
+```{r gs-ftsw-means}
+gs_mean <- gs_tcrit_indiv %>%
+  filter(
+    !is.na(gs_tcrit),
+    gs_tcrit > 0.10,
+    gs_tcrit < 0.90
+  ) %>%
+  group_by(
+    species_facet
+  ) %>%
+  summarise(
+    gs_tcrit_mean =
+      mean(
+        gs_tcrit,
+        na.rm = TRUE
+      ),
+
+    sd_gs =
+      sd(
+        gs_tcrit,
+        na.rm = TRUE
+      ),
+
+    n = n(),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    type = "gs_tcrit"
+  )
+
+gs_mean
+```
+
+```{r gs-ftsw-figure}
+plot_lines_gs <- gs_mean %>%
+  rowwise() %>%
+  mutate(
+    ftsw_values =
+      list(
+        seq(
+          1,
+          0,
+          length.out = 200
+        )
+      ),
+
+    Ngs_line =
+      list({
+
+        gs_crit <-
+          gs_tcrit_mean
+
+        x <-
+          seq(
+            1,
+            0,
+            length.out = 200
+          )
+
+        slope_after <-
+          -1 / gs_crit
+
+        y <-
+          ifelse(
+            x >= gs_crit,
+            1,
+            1 +
+              slope_after *
+              (
+                gs_crit - x
+              )
+          )
+
+        y[y < 0] <- 0
+
+        y
+      })
+  ) %>%
+  unnest(
+    c(
+      ftsw_values,
+      Ngs_line
+    )
+  )
+
+ggplot() +
+  geom_point(
+    data =
+      greenhouse_data %>%
+      filter(
+        treatment == "drought"
+      ),
+    aes(
+      x = ftsw,
+      y = Ngs_max
+    ),
+    alpha = 0.6,
+    size = 2
+  ) +
+  geom_line(
+    data = plot_lines_gs,
+    aes(
+      x = ftsw_values,
+      y = Ngs_line
+    ),
+    linewidth = 1.2
+  ) +
+  geom_vline(
+    data = gs_mean,
+    aes(
+      xintercept =
+        gs_tcrit_mean,
+      linetype = type
+    ),
+    linewidth = 0.8
+  ) +
+  scale_linetype_manual(
+    name = "",
+    values = c(
+      gs_tcrit = "dashed"
+    ),
+    labels = c(
+      gs_tcrit = "FTSWt"
+    )
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_reverse() +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "FTSW",
+    y = "Ngs"
+  )
+```
+
+## Statistical comparison
+
+```{r gs-ftsw-stats}
+kruskal.test(
+  gs_tcrit ~ species_facet,
+  data = gs_tcrit_indiv
+)
+
+dunnTest(
+  gs_tcrit ~ species_facet,
+  data = gs_tcrit_indiv,
+  method = "bonferroni"
+)
+```
+
+# 17. Biomass allocation
+
+## 17.1 Import biomass data
+
+```{r biomass-import}
+biomass_final <- read_csv2(
+  "biomass_final.csv"
+) %>%
+  mutate(
+    `leaf mass` =
+      as.numeric(
+        str_replace(
+          `leaf mass`,
+          ",",
+          "."
+        )
+      ),
+
+    `stem mass` =
+      as.numeric(
+        str_replace(
+          `stem mass`,
+          ",",
+          "."
+        )
+      ),
+
+    `root mass` =
+      as.numeric(
+        str_replace(
+          `root mass`,
+          ",",
+          "."
+        )
+      )
+  )
+```
+
+## 17.2 Biomass ratios
+
+```{r biomass-processing}
+biomass_processed <- biomass_final %>%
+  mutate(
+    total_biomass =
+      `leaf mass` +
+      `stem mass` +
+      `root mass`,
+
+    leaf_ratio =
+      `leaf mass` /
+      total_biomass,
+
+    stem_ratio =
+      `stem mass` /
+      total_biomass,
+
+    root_ratio =
+      `root mass` /
+      total_biomass,
+
+    leaf_pct =
+      leaf_ratio * 100,
+
+    stem_pct =
+      stem_ratio * 100,
+
+    root_pct =
+      root_ratio * 100,
+
+    shoot_mass =
+      `stem mass` +
+      `leaf mass`,
+
+    root_shoot_ratio =
+      `root mass` /
+      shoot_mass
+  )
+```
+
+## 17.3 Normality
+
+```{r biomass-normality}
+normality_tests <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_leaf =
+      shapiro.test(
+        leaf_ratio
+      )$p.value,
+
+    shapiro_stem =
+      shapiro.test(
+        stem_ratio
+      )$p.value,
+
+    shapiro_root =
+      shapiro.test(
+        root_ratio
+      )$p.value,
+
+    shapiro_RS =
+      shapiro.test(
+        root_shoot_ratio
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+normality_tests
+```
+
+## 17.4 Dry-weight allocation
+
+```{r biomass-summary}
+biomass_summary <- biomass_processed %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    leaf_pct =
+      mean(
+        leaf_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    stem_pct =
+      mean(
+        stem_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    root_pct =
+      mean(
+        root_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet =
+      str_to_sentence(species),
+
+    treatment =
+      str_to_sentence(treatment)
+  ) %>%
+  pivot_longer(
+    cols = c(
+      root_pct,
+      stem_pct,
+      leaf_pct
+    ),
+    names_to = "organ",
+    values_to = "percent"
+  ) %>%
+  mutate(
+    organ =
+      factor(
+        organ,
+        levels = c(
+          "root_pct",
+          "stem_pct",
+          "leaf_pct"
+        )
+      )
+  )
+
+ggplot(
+  biomass_summary,
+  aes(
+    x = treatment,
+    y = percent,
+    fill = organ
+  )
+) +
+  geom_bar(
+    stat = "identity",
+    position = "stack",
+    color = "black",
+    width = 0.6
+  ) +
+  facet_wrap(
+    ~ species_facet
+  ) +
+  scale_fill_grey(
+    start = 0.3,
+    end = 0.8,
+    labels = c(
+      "Root",
+      "Stem",
+      "Leaf"
+    ),
+    name = "Organ"
+  ) +
+  labs(
+    x = "Treatment",
+    y = "Dry weight allocation (%)"
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+## 17.5 Species and treatment effects
+
+```{r biomass-species-tests}
+allocation_species_control <- list(
+  root =
+    kruskal.test(
+      root_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    ),
+
+  stem =
+    kruskal.test(
+      stem_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    ),
+
+  leaf =
+    kruskal.test(
+      leaf_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    )
+)
+
+allocation_species_drought <- list(
+  root =
+    kruskal.test(
+      root_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    ),
+
+  stem =
+    kruskal.test(
+      stem_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    ),
+
+  leaf =
+    kruskal.test(
+      leaf_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    )
+)
+
+allocation_species_control
+allocation_species_drought
+```
+
+```{r biomass-treatment-tests}
+allocation_tests <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    root_p =
+      wilcox.test(
+        root_ratio ~ treatment
+      )$p.value,
+
+    stem_p =
+      wilcox.test(
+        stem_ratio ~ treatment
+      )$p.value,
+
+    leaf_p =
+      wilcox.test(
+        leaf_ratio ~ treatment
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+allocation_tests
+```
+
+# 18. Root-to-shoot ratio
+
+```{r root-shoot-summary}
+r_s_summary <- biomass_processed %>%
+  mutate(
+    species_plot =
+      str_to_sentence(species)
+  ) %>%
+  group_by(
+    species_plot,
+    treatment
+  ) %>%
+  summarise(
+    mean_RS =
+      mean(
+        root_shoot_ratio,
+        na.rm = TRUE
+      ),
+
+    se_RS =
+      sd(
+        root_shoot_ratio,
+        na.rm = TRUE
+      ) / sqrt(n()),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  r_s_summary,
+  aes(
+    x = species_plot,
+    y = mean_RS,
+    fill = treatment
+  )
+) +
+  geom_bar(
+    stat = "identity",
+    position =
+      position_dodge(
+        width = 0.7
+      ),
+    width = 0.6,
+    color = "black"
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_RS - se_RS,
+      ymax = mean_RS + se_RS
+    ),
+    width = 0.2,
+    position =
+      position_dodge(
+        width = 0.7
+      )
+  ) +
+  scale_fill_grey(
+    start = 0.8,
+    end = 0.3,
+    name = "Treatment",
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Species",
+    y = "Root-to-shoot ratio"
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    axis.text.x =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+```{r root-shoot-treatment}
+r_s_wilcox_treatment <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    wilcox_p =
+      wilcox.test(
+        root_shoot_ratio ~ treatment
+      )$p.value,
+    .groups = "drop"
+  )
+
+r_s_wilcox_treatment
+```
+
+```{r root-shoot-species}
+rs_species_control <-
+  kruskal.test(
+    root_shoot_ratio ~ species,
+    data =
+      filter(
+        biomass_processed,
+        treatment == "control"
+      )
+  )
+
+rs_species_drought <-
+  kruskal.test(
+    root_shoot_ratio ~ species,
+    data =
+      filter(
+        biomass_processed,
+        treatment == "drought"
+      )
+  )
+
+rs_species_control
+rs_species_drought
+```
+
+# 19. Water requirement
+
+## 19.1 Individual transpiration metrics
+
+```{r transpiration-metrics}
+tr_metrics <- greenhouse_data %>%
+  arrange(
+    species,
+    individual,
+    date
+  ) %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  summarise(
+    TRi =
+      first(
+        transpiration_rate
+      ),
+
+    TRf =
+      last(
+        transpiration_rate
+      ),
+
+    TRt =
+      sum(
+        transpiration_rate,
+        na.rm = TRUE
+      ),
+
+    duration_days =
+      n_distinct(date),
+
+    WC =
+      TRt /
+      duration_days,
+
+    .groups = "drop"
+  )
+
+tr_metrics
+```
+
+## 19.2 Water requirement
+
+```{r water-requirement}
+biomass_total <- biomass_final %>%
+  dplyr::mutate(
+    total_dry_mass =
+      `leaf mass` +
+      `stem mass` +
+      `root mass`
+  ) %>%
+  dplyr::select(
+    species,
+    individual,
+    treatment,
+    total_dry_mass
+  )
+
+water_use <- tr_metrics %>%
+  dplyr::left_join(
+    biomass_total,
+    by = c(
+      "species",
+      "individual",
+      "treatment"
+    )
+  ) %>%
+  dplyr::mutate(
+    WR =
+      TRt /
+      total_dry_mass
+  )
+
+water_use_stats <- water_use %>%
+  dplyr::group_by(
+    species,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    
+    TRi_mean =
+      mean(
+        TRi,
+        na.rm = TRUE
+      ),
+    
+    TRi_sd =
+      sd(
+        TRi,
+        na.rm = TRUE
+      ),
+    
+    TRf_mean =
+      mean(
+        TRf,
+        na.rm = TRUE
+      ),
+    
+    TRf_sd =
+      sd(
+        TRf,
+        na.rm = TRUE
+      ),
+    
+    TRt_mean =
+      mean(
+        TRt,
+        na.rm = TRUE
+      ),
+    
+    TRt_sd =
+      sd(
+        TRt,
+        na.rm = TRUE
+      ),
+    
+    WC_mean =
+      mean(
+        WC,
+        na.rm = TRUE
+      ),
+    
+    WC_sd =
+      sd(
+        WC,
+        na.rm = TRUE
+      ),
+    
+    WR_mean =
+      mean(
+        WR,
+        na.rm = TRUE
+      ),
+    
+    WR_sd =
+      sd(
+        WR,
+        na.rm = TRUE
+      ),
+    
+    n = dplyr::n(),
+    
+    .groups = "drop"
+  )
+
+
+# View results
+water_use_stats
+```
+
+## 19.3 Water requirement per individual
+
+```{r water-individual}
+water_metrics_individual <- greenhouse_data %>%
+  dplyr::group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    TRt = sum(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::left_join(
+    biomass_final %>%
+      dplyr::mutate(
+        total_dry_mass =
+          `leaf mass` +
+          `stem mass` +
+          `root mass`
+      ) %>%
+      dplyr::select(
+        species,
+        individual,
+        treatment,
+        total_dry_mass
+      ),
+    by = c(
+      "species",
+      "individual",
+      "treatment"
+    )
+  ) %>%
+  dplyr::mutate(
+    WR = TRt / total_dry_mass,
+    species_plot = stringr::str_to_sentence(species)
+  )
+
+water_metrics_individual
+```
+
+## 19.4 Water requirement figure
+
+```{r water-requirement-figure}
+dodge <-
+  position_dodge(
+    width = 0.6
+  )
+
+ggplot(
+  water_metrics_individual,
+  aes(
+    x = species_plot,
+    y = WR,
+    fill = treatment
+  )
+) +
+  geom_boxplot(
+    width = 0.6,
+    color = "black",
+    outlier.shape = 21,
+    position = dodge
+  ) +
+  stat_summary(
+    aes(
+      group = treatment
+    ),
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3,
+    color = "black",
+    fill = "white",
+    position = dodge
+  ) +
+  scale_fill_grey(
+    start = 0.8,
+    end = 0.3,
+    name = "Treatment",
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Species",
+    y = expression(
+      "Water requirement (g H"[2] *
+        "O g"^{-1} *
+        " DW)"
+    )
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    axis.text.x =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+## 19.5 Water requirement statistical tests
+
+```{r water-treatment-tests}
+within_species_tests <-
+  water_metrics_individual %>%
+  group_by(species) %>%
+  summarise(
+    wilcox_p =
+      wilcox.test(
+        WR ~ treatment
+      )$p.value,
+    .groups = "drop"
+  )
+
+within_species_tests
+```
+
+```{r water-species-tests}
+control_species_test <-
+  water_metrics_individual %>%
+  filter(
+    treatment == "control"
+  ) %>%
+  summarise(
+    kruskal_p =
+      kruskal.test(
+        WR ~ species
+      )$p.value
+  )
+
+drought_species_test <-
+  water_metrics_individual %>%
+  filter(
+    treatment == "drought"
+  ) %>%
+  summarise(
+    kruskal_p =
+      kruskal.test(
+        WR ~ species
+      )$p.value
+  )
+
+control_species_test
+drought_species_test
+```
+
+```{r water-dunn}
+dunn_control <-
+  dunnTest(
+    WR ~ species,
+    data =
+      filter(
+        water_metrics_individual,
+        treatment == "control"
+      ),
+    method = "bonferroni"
+  )
+
+dunn_drought <-
+  dunnTest(
+    WR ~ species,
+    data =
+      filter(
+        water_metrics_individual,
+        treatment == "drought"
+      ),
+    method = "bonferroni"
+  )
+
+dunn_control
+dunn_drought
+```
+
+# 20. Final water-requirement summary
+
+```{r water-summary}
+WR_summary <- water_metrics_individual %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    mean_WR =
+      mean(
+        WR,
+        na.rm = TRUE
+      ),
+
+    sd_WR =
+      sd(
+        WR,
+        na.rm = TRUE
+      ),
+
+    n = n(),
+
+    .groups = "drop"
+  )
+
+WR_summary
+```
+
+# End of analysis
+
+# Corrections
+## 3.3 Radiation data
+
+```{r import-the-radiation-data}
+radiation_data <- read_delim(
+  "C:/Users/thabo/OneDrive/Chris MSc/Data analysis/MSc Xylem Vulnerability Curves/Raw data/2025Radiation.csv",
+  delim = ";",
+  locale = locale(decimal_mark = "."),
+  trim_ws = TRUE,
+  show_col_types = FALSE
+) %>%
+  janitor::clean_names() %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%d-%m-%Y %H:%M:%S"
+    ),
+    radiation_w_m2 = as.numeric(radiation_w_m2),
+    radiation_sum_j_cm2 = as.numeric(radiation_sum_j_cm2)
+  )
+
+message("Radiation data imported.")
+
+glimpse(radiation_data)
+```
+
+## 3.4 Greenhouse PRIVA data
+
+```{r import-the-priva-data}
+priva_data <- readr::read_delim(
+  "../Raw data/202511priva.csv",
+  delim = ";",
+  locale = readr::locale(decimal_mark = "."),
+  trim_ws = TRUE,
+  show_col_types = FALSE
+) %>%
+  janitor::clean_names()
+
+message("Priva data imported.")
+```
+
+# 4. Derived variables
+
+## 4.1 Vapour pressure deficit
+
+```{r calculate-the-vpd}
+weather_data <- weather_data %>%
+  mutate(
+    svp = 0.6108 *
+      exp(
+        (17.27 * outdoor_temperature_c) /
+          (outdoor_temperature_c + 237.3)
+      ),
+    vpd = svp *
+      (1 - outdoor_humidity_percent / 100)
+  )
+
+# Convert PRIVA environmental variables to numeric
+# before calculating indoor VPD.
+
+rh_and_temp_data <- priva_data %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%Y/%m/%d %H:%M:%S"
+    ),
+    mean_grh_temp = as.numeric(mean_grh_temp),
+    mean_rh = as.numeric(mean_rh)
+  ) %>%
+  mutate(
+    svp = 0.6108 *
+      exp(
+        (17.27 * mean_grh_temp) /
+          (mean_grh_temp + 237.3)
+      ),
+    vpd = svp *
+      (1 - mean_rh / 100)
+  )
+```
+
+## 4.2 Stomatal conductance and transpiration
+
+```{r the-derived-greenhouse}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  arrange(date, .by_group = TRUE) %>%
+  mutate(
+    initial_mass = first(mass),
+
+    transpiration_rate = case_when(
+      treatment == "drought" ~ lag(mass) - mass,
+      treatment == "control" ~ initial_mass - mass,
+      TRUE ~ NA_real_
+    ),
+
+    mean_gs = rowMeans(
+      cbind(gs1, gs2, gs3),
+      na.rm = TRUE
+    )
+  ) %>%
+  ungroup()
+```
+
+### Exclusion of physiologically implausible gs values
+
+```{r now-filter-gs}
+greenhouse_data <- greenhouse_data %>%
+  filter(
+    mean_gs <= 600 |
+      is.na(mean_gs)
+  )
+```
+
+## 4.3 Fraction of transpirable soil water
+
+```{r then-calculate-ftsw}
+drought_only <- greenhouse_data %>%
+  filter(treatment == "drought") %>%
+  group_by(
+    species,
+    individual
+  ) %>%
+  arrange(date, .by_group = TRUE) %>%
+  mutate(
+    field_capacity = max(
+      mass,
+      na.rm = TRUE
+    ),
+
+    dry_mass = min(
+      mass,
+      na.rm = TRUE
+    ),
+
+    ftsw = (
+      mass - dry_mass
+    ) / (
+      field_capacity - dry_mass
+    )
+  ) %>%
+  ungroup()
+
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    ),
+
+    day_num = as.numeric(
+      date - min(
+        date,
+        na.rm = TRUE
+      )
+    )
+  )
+```
+
+## 4.4 Species labels and experimental day
+
+```{r then-species-labels}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    ),
+
+    day_num = as.numeric(
+      date - min(
+        date,
+        na.rm = TRUE
+      )
+    )
+  )
+```
+
+# 5. Diurnal and daily trends
+
+## 5.1 Mass over time
+
+```{r the-mass-over-time}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = date,
+    y = mass,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  facet_wrap(~ species, scales = "fixed") +
+  scale_y_continuous(
+    limits = c(0, 4500)
+  ) +
+  labs(
+    title = "Mass Over Time by Treatment",
+    x = "Date",
+    y = "Mass (g)",
+    color = "Treatment"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      ),
+    legend.position = "top"
+  )
+```
+
+## 5.2 Raw stomatal conductance
+
+```{r the-raw-gs}
+ggplot(
+  greenhouse_data,
+  aes(x = date)
+) +
+  geom_point(
+    aes(y = gs1, color = "gs1"),
+    size = 2
+  ) +
+  geom_point(
+    aes(y = gs2, color = "gs2"),
+    size = 2
+  ) +
+  geom_point(
+    aes(y = gs3, color = "gs3"),
+    size = 2
+  ) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  labs(
+    title = "Stomatal Conductance Over Time (Raw Leaves)",
+    x = "Date",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    ),
+    color = "Leaf"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      ),
+    legend.position = "top"
+  )
+```
+
+## 5.3 Individual transpiration rate
+
+```{r the-individual-transpiration}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = date,
+    y = transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(size = 2) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 500),
+    breaks = seq(0, 500, 100)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "TR (g day⁻¹)",
+    color = "Treatment"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top"
+  )
+```
+
+## 5.4 Species-level transpiration rate
+
+```{r the-species-transpiration}
+tr_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    date
+  ) %>%
+  summarise(
+    mean_tr = mean(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    se_tr = sd(
+      transpiration_rate,
+      na.rm = TRUE
+    ) / sqrt(sum(!is.na(transpiration_rate))),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    )
+  )
+
+ggplot(
+  tr_summary,
+  aes(
+    x = date,
+    y = mean_tr,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_tr - se_tr,
+      ymax = mean_tr + se_tr
+    ),
+    width = 0.2
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 300),
+    breaks = seq(0, 300, 50)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    breaks = c(
+      "control",
+      "drought"
+    ),
+    values = c(
+      "control" = "steelblue",
+      "drought" = "red"
+    ),
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Date",
+    y = "TR (g day⁻¹)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## 5.5 Species-level stomatal conductance
+
+```{r the-species-gs}
+gs_species_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    date
+  ) %>%
+  summarise(
+    mean_gs = mean(
+      mean_gs,
+      na.rm = TRUE
+    ),
+    se_gs = sd(
+      mean_gs,
+      na.rm = TRUE
+    ) / sqrt(sum(!is.na(mean_gs))),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet = paste(
+      str_to_title(word(species, 1)),
+      str_to_lower(word(species, 2))
+    )
+  )
+
+ggplot(
+  gs_species_summary,
+  aes(
+    x = date,
+    y = mean_gs,
+    color = treatment
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_gs - se_gs,
+      ymax = mean_gs + se_gs
+    ),
+    width = 0.2
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 600)
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    breaks = c(
+      "control",
+      "drought"
+    ),
+    values = c(
+      "control" = "steelblue",
+      "drought" = "red"
+    ),
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Date",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.line = element_line(
+      linewidth = 0.5
+    ),
+    axis.ticks = element_line(),
+    axis.ticks.length = unit(
+      0.25,
+      "cm"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+# 6. FTSW dynamics
+
+```{r the-ftsw-summary}
+ftsw_summary <- greenhouse_data %>%
+  filter(treatment == "drought") %>%
+  group_by(
+    species_facet = str_to_sentence(species),
+    date
+  ) %>%
+  summarise(
+    mean_ftsw = mean(
+      ftsw,
+      na.rm = TRUE
+    ),
+    se_ftsw = sd(
+      ftsw,
+      na.rm = TRUE
+    ) / sqrt(sum(!is.na(ftsw))),
+    .groups = "drop"
+  )
+```
+
+## Individual FTSW trajectories
+
+```{r the-individual-ftsw}
+ggplot(
+  greenhouse_data %>%
+    filter(treatment == "drought"),
+  aes(
+    x = date,
+    y = ftsw,
+    color = individual,
+    group = individual
+  )
+) +
+  geom_point(size = 3) +
+  geom_line(linewidth = 1) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "FTSW Over Time for Drought Pots",
+    x = "Date",
+    y = "FTSW",
+    color = "Individual"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x =
+      element_text(
+        angle = 45,
+        hjust = 1
+      )
+  )
+```
+
+## Species-level FTSW
+
+```{r plot-of-species-ftsw}
+ggplot(
+  ftsw_summary,
+  aes(
+    x = date,
+    y = mean_ftsw
+  )
+) +
+  geom_point(size = 3) +
+  geom_errorbar(
+    aes(
+      ymin = mean_ftsw - se_ftsw,
+      ymax = mean_ftsw + se_ftsw
+    ),
+    width = 0.2
+  ) +
+  geom_line(
+    aes(group = 1),
+    linewidth = 1
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "FTSW"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(
+      face = "italic"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    axis.line = element_line(),
+    axis.ticks = element_line()
+  )
+```
+
+# 7. Drought threshold relative to control
+
+```{r the-drought-threshold}
+latest_date <- max(
+  greenhouse_data$date,
+  na.rm = TRUE
+)
+
+comparison_today <- greenhouse_data %>%
+  filter(date == latest_date) %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    mean_TR = mean(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    mean_GS = mean(
+      mean_gs,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = treatment,
+    values_from = c(
+      mean_TR,
+      mean_GS
+    )
+  ) %>%
+  rename(
+    control_TR = mean_TR_control,
+    drought_TR = mean_TR_drought,
+    control_GS = mean_GS_control,
+    drought_GS = mean_GS_drought
+  ) %>%
+  mutate(
+    TR_below_20pct =
+      ifelse(
+        !is.na(drought_TR) &
+          !is.na(control_TR),
+        drought_TR <
+          0.2 * control_TR,
+        NA
+      ),
+
+    GS_below_20pct =
+      ifelse(
+        !is.na(drought_GS) &
+          !is.na(control_GS),
+        drought_GS <
+          0.2 * control_GS,
+        NA
+      )
+  )
+
+comparison_today
+```
+
+# 8. Environmental conditions
+
+## 8.1 Merge indoor and outdoor environmental data
+
+```{r the-environmental-merge}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    datetime = as.POSIXct(
+      paste(
+        date,
+        gs_time
+      ),
+      format = "%Y-%m-%d %H:%M:%S"
+    )
+  )
+
+greenhouse_env <- fuzzy_left_join(
+  greenhouse_data,
+  rh_and_temp_data,
+  by = c(
+    "datetime" = "time"
+  ),
+  match_fun = function(x, y) {
+    abs(
+      difftime(
+        x,
+        y,
+        units = "mins"
+      )
+    ) <= 15
+  }
+) %>%
+  rename(
+    temp_in = mean_grh_temp,
+    rh_in = mean_rh,
+    svp_in = svp,
+    vpd_in = vpd
+  )
+
+greenhouse_env <- fuzzy_left_join(
+  greenhouse_env,
+  weather_data,
+  by = c(
+    "datetime" = "time"
+  ),
+  match_fun = function(x, y) {
+    abs(
+      difftime(
+        x,
+        y,
+        units = "mins"
+      )
+    ) <= 15
+  }
+) %>%
+  rename(
+    temp_out = outdoor_temperature_c,
+    rh_out = outdoor_humidity_percent,
+    svp_out = svp,
+    vpd_out = vpd,
+    solar = solar_rad_w_m2
+  )
+```
+
+## 8.2 Indoor versus outdoor predictors of gs
+
+```{r the-environmental-models}
+greenhouse_env <- greenhouse_env %>%
+  dplyr::mutate(
+    species = as.factor(species),
+    treatment = as.factor(treatment)
+  )
+
+model_data_in <- greenhouse_env %>%
+  dplyr::select(
+    mean_gs,
+    temp_in,
+    vpd_in,
+    solar,
+    treatment,
+    species
+  ) %>%
+  tidyr::drop_na()
+
+model_data_out <- greenhouse_env %>%
+  dplyr::select(
+    mean_gs,
+    temp_out,
+    vpd_out,
+    solar,
+    treatment,
+    species
+  ) %>%
+  tidyr::drop_na()
+
+if (nrow(model_data_in) > 0) {
+
+  glm_gs_in <- glm(
+    mean_gs ~
+      temp_in +
+      vpd_in +
+      solar +
+      treatment +
+      species,
+    data = model_data_in,
+    family = gaussian()
+  )
+
+} else {
+
+  glm_gs_in <- NULL
+
+  message(
+    "Indoor environmental model not fitted: ",
+    "no complete observations for temp_in and/or vpd_in."
+  )
+}
+
+if (nrow(model_data_out) > 0) {
+
+  glm_gs_out <- glm(
+    mean_gs ~
+      temp_out +
+      vpd_out +
+      solar +
+      treatment +
+      species,
+    data = model_data_out,
+    family = gaussian()
+  )
+
+} else {
+
+  glm_gs_out <- NULL
+
+  message(
+    "Outdoor environmental model not fitted: ",
+    "no complete observations."
+  )
+}
+
+if (!is.null(glm_gs_out)) {
+
+  if (!is.null(glm_gs_in)) {
+
+    AIC(
+      glm_gs_in,
+      glm_gs_out
+    )
+
+  } else {
+
+    AIC(
+      glm_gs_out
+    )
+  }
+}
+```
+
+## 8.3 Climatic conditions during experiment
+
+```{r the-climate-summary}
+priva_plot <- rh_and_temp_data %>%
+  filter(
+    time >= as.POSIXct(
+      "2025-11-06"
+    ) &
+      time <= as.POSIXct(
+        "2025-11-26"
+      )
+  ) %>%
+  mutate(
+    date = as.Date(time)
+  )
+
+priva_summary <- priva_plot %>%
+  summarise(
+    temp_min = min(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_max = max(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_mean = mean(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+    temp_sd = sd(
+      mean_grh_temp,
+      na.rm = TRUE
+    ),
+
+    rh_min = min(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_max = max(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_mean = mean(
+      mean_rh,
+      na.rm = TRUE
+    ),
+    rh_sd = sd(
+      mean_rh,
+      na.rm = TRUE
+    ),
+
+    vpd_min = min(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_max = max(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_mean = mean(
+      vpd,
+      na.rm = TRUE
+    ),
+    vpd_sd = sd(
+      vpd,
+      na.rm = TRUE
+    )
+  )
+
+priva_summary
+```
+
+## VPD model
+
+```{r the-vpd-model}
+priva_plot <- priva_data %>%
+  dplyr::mutate(
+    time = as.POSIXct(
+      time,
+      format = "%d-%m-%Y %H:%M:%S"
+    ),
+
+    # Saturation vapour pressure (kPa)
+    es = 0.6108 * exp(
+      (17.27 * mean_grh_temp) /
+        (mean_grh_temp + 237.3)
+    ),
+
+    # Vapour pressure deficit (kPa)
+    vpd = es * (1 - mean_rh / 100)
+  ) %>%
+  dplyr::select(
+    time,
+    mean_grh_temp,
+    mean_rh,
+    vpd
+  )
+radiation_data <- radiation_data %>%
+  dplyr::mutate(
+    time = as.POSIXct(
+      time,
+      format = "%d-%m-%Y %H:%M:%S"
+    )
+  )
+
+priva_plot_joined <- priva_plot %>%
+  dplyr::left_join(
+    radiation_data %>%
+      dplyr::select(
+        time,
+        radiation_w_m2
+      ),
+    by = "time"
+  )
+vpd_model_data <- priva_plot %>%
+  dplyr::select(
+    vpd,
+    mean_grh_temp,
+    mean_rh
+  ) %>%
+  tidyr::drop_na()
+
+glm_vpd <- glm(
+  vpd ~ mean_grh_temp + mean_rh,
+  data = vpd_model_data,
+  family = gaussian()
+)
+
+summary(glm_vpd)
+dplyr::glimpse(priva_plot)
+```
+
+## Radiation summary
+
+```{r the-radiation-summary}
+radiation_summary <- radiation_data %>%
+  mutate(
+    date = as.Date(time)
+  ) %>%
+  filter(
+    date >= as.Date("2025-11-06") &
+      date <= as.Date("2025-11-25")
+  ) %>%
+  summarise(
+    min_radiation = min(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    max_radiation = max(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    mean_radiation = mean(
+      radiation_w_m2,
+      na.rm = TRUE
+    ),
+    median_radiation = median(
+      radiation_w_m2,
+      na.rm = TRUE
+    )
+  )
+
+radiation_summary
+```
+
+## Environmental conditions figure
+
+```{r the-environmental-figure}
+# Check the time formats
+class(priva_plot$time)
+class(radiation_data$time)
+
+# Convert radiation time to POSIXct
+radiation_data <- radiation_data %>%
+  mutate(
+    time = as.POSIXct(
+      time,
+      format = "%Y/%m/%d %H:%M",
+      tz = ""
+    )
+  )
+
+# Check that conversion worked
+str(radiation_data$time)
+
+# Join radiation data to PRIVA data
+priva_plot_joined <- priva_plot %>%
+  left_join(
+    radiation_data %>%
+      dplyr::select(
+        time,
+        radiation_w_m2
+      ),
+    by = "time"
+  )
+
+message("Radiation data successfully joined to PRIVA data.")
+
+ggplot(
+  priva_plot_long,
+  aes(
+    x = time,
+    y = value,
+    color = variable
+  )
+) +
+  geom_line(linewidth = 1) +
+  facet_grid(
+    variable ~ .,
+    scales = "free"
+  ) +
+  scale_x_datetime(
+    date_breaks = "1 day",
+    date_labels = "%d/%m",
+    limits = as.POSIXct(
+      c(
+        "2025-11-06 00:00:00",
+        "2025-11-25 23:59:59"
+      )
+    ),
+    expand = c(0, 0)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "Date",
+    y = "Value",
+    color = "Variable"
+  )
+```
+
+# 9. Normality checks and transformations
+
+```{r the-normality-gs}
+shapiro.test(
+  greenhouse_data$mean_gs
+)
+
+greenhouse_data %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_p =
+      shapiro.test(mean_gs)$p.value,
+    .groups = "drop"
+  )
+
+greenhouse_data %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    shapiro_p =
+      shapiro.test(mean_gs)$p.value,
+    .groups = "drop"
+  )
+```
+
+## Transformations
+
+```{r the-gs-transformations}
+greenhouse_data <- greenhouse_data %>%
+  mutate(
+    log_gs = log(
+      mean_gs + 1
+    ),
+    sqrt_gs = sqrt(
+      mean_gs
+    ),
+    rec_gs = 1 / (
+      mean_gs + 1
+    )
+  )
+```
+
+```{r the-transformation-tests}
+shapiro_by_group <- function(
+    df,
+    variable,
+    group_vars = NULL
+) {
+
+  if (!is.null(group_vars)) {
+
+    df %>%
+      group_by(
+        across(
+          all_of(group_vars)
+        )
+      ) %>%
+      summarise(
+        shapiro_p =
+          shapiro.test(
+            .data[[variable]]
+          )$p.value,
+        .groups = "drop"
+      )
+
+  } else {
+
+    shapiro.test(
+      df[[variable]]
+    )$p.value
+
+  }
+}
+
+shapiro_by_group(
+  greenhouse_data,
+  "log_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "sqrt_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "rec_gs"
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "log_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "sqrt_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+
+shapiro_by_group(
+  greenhouse_data,
+  "rec_gs",
+  c(
+    "species",
+    "treatment"
+  )
+)
+```
+
+```{r the-gs-distribution}
+ggplot(
+  greenhouse_data,
+  aes(
+    x = log_gs,
+    fill = treatment
+  )
+) +
+  geom_histogram(
+    bins = 20,
+    alpha = 0.6,
+    position = "identity"
+  ) +
+  facet_wrap(~ species) +
+  labs(
+    title =
+      "Distribution of log-transformed mean gs",
+    x = "Log-transformed gs",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+# 10. Repeated-measures mixed models
+
+The individual plant was included as a random effect to account for repeated measurements from the same plant over time.
+
+```{r the-mixed-models}
+gs_model_log <- lmer(
+  log_gs ~
+    treatment * species +
+    (1 | individual),
+  data = greenhouse_data
+)
+
+anova(
+  gs_model_log
+)
+
+summary(
+  gs_model_log
+)
+```
+
+```{r the-transpiration-mixed-model}
+tr_model <- lmer(
+  transpiration_rate ~
+    treatment * species +
+    (1 | individual),
+  data = greenhouse_data
+)
+
+anova(
+  tr_model
+)
+
+summary(
+  tr_model
+)
+```
+
+# 11. Correlations with environmental variables
+
+## 11.1 Daily VPD
+
+```{r the-daily-vpd}
+daily_vpd <- rh_and_temp_data %>%
+  mutate(
+    date = as.Date(time)
+  ) %>%
+  group_by(date) %>%
+  summarise(
+    mean_vpd = mean(
+      vpd,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  )
+
+greenhouse_data <- greenhouse_data %>%
+  left_join(
+    daily_vpd,
+    by = "date"
+  )
+```
+
+## 11.2 Daily solar radiation
+
+```{r the-daily-radiation}
+radiation_daily <- radiation_data %>%
+  mutate(
+    time = as.POSIXct(time),
+    date = as.Date(time)
+  ) %>%
+  group_by(date) %>%
+  summarise(
+    daily_avg_radiation =
+      mean(
+        radiation_w_m2,
+        na.rm = TRUE
+      ),
+    .groups = "drop"
+  )
+
+greenhouse_data <- greenhouse_data %>%
+  left_join(
+    radiation_daily,
+    by = "date"
+  )
+```
+
+## 11.3 gs versus VPD
+
+```{r the-spearman-gs-vpd}
+# Make sure greenhouse datetime is POSIXct
+greenhouse_data <- greenhouse_data %>%
+  dplyr::mutate(
+    datetime = as.POSIXct(
+      datetime
+    )
+  )
+
+
+# ---------------------------------------------------------
+# Prepare Priva environmental data
+# ---------------------------------------------------------
+
+vpd_data <- priva_plot %>%
+  dplyr::select(
+    time,
+    vpd
+  ) %>%
+  dplyr::rename(
+    mean_vpd = vpd
+  ) %>%
+  dplyr::mutate(
+    time = as.POSIXct(time)
+  )
+
+
+# ---------------------------------------------------------
+# Match each greenhouse measurement to the nearest
+# Priva VPD measurement
+# ---------------------------------------------------------
+
+greenhouse_data <- greenhouse_data %>%
+  fuzzyjoin::difference_left_join(
+    vpd_data,
+    by = c(
+      "datetime" = "time"
+    ),
+    max_dist = 15 * 60,
+    distance_col = "time_difference"
+  ) %>%
+  dplyr::group_by(
+    date,
+    species,
+    individual,
+    treatment
+  ) %>%
+  dplyr::slice_min(
+    abs(time_difference),
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(
+    -time,
+    -time_difference
+  )
+
+
+# ---------------------------------------------------------
+# Check that VPD was successfully matched
+# ---------------------------------------------------------
+
+greenhouse_data %>%
+  dplyr::summarise(
+    n = dplyr::n(),
+    n_mean_gs = sum(!is.na(mean_gs)),
+    n_mean_vpd = sum(!is.na(mean_vpd))
+  )
+
+
+# ---------------------------------------------------------
+# Spearman correlation:
+# stomatal conductance vs VPD
+# ---------------------------------------------------------
+
+spearman_results <- greenhouse_data %>%
+  dplyr::filter(
+    !is.na(mean_gs),
+    !is.na(mean_vpd)
+  ) %>%
+  dplyr::group_by(
+    species_facet,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    
+    n = dplyr::n(),
+
+    rho = cor(
+      mean_gs,
+      mean_vpd,
+      method = "spearman"
+    ),
+
+    p_value = cor.test(
+      mean_gs,
+      mean_vpd,
+      method = "spearman",
+      exact = FALSE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+spearman_results
+```
+
+```{r the-gs-vpd-figure}
+rho_labels <- spearman_results %>%
+  group_by(species_facet) %>%
+  mutate(
+    y_base = max(
+      greenhouse_data$mean_gs,
+      na.rm = TRUE
+    ) * 1.05,
+
+    y_pos =
+      y_base +
+      row_number() *
+      0.12 *
+      max(
+        greenhouse_data$mean_gs,
+        na.rm = TRUE
+      ),
+
+    label = paste0(
+      "\u03c1 = ",
+      round(rho, 2)
+    )
+  ) %>%
+  ungroup()
+
+ggplot(
+  greenhouse_data %>%
+    filter(
+      !is.na(mean_vpd),
+      !is.na(mean_gs)
+    ),
+  aes(
+    x = mean_vpd,
+    y = mean_gs,
+    color = treatment
+  )
+) +
+
+  geom_point(
+    alpha = 0.2,
+    size = 2
+  ) +
+
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+
+  geom_text(
+    data = rho_labels,
+    aes(
+      x = min(
+        greenhouse_data$mean_vpd,
+        na.rm = TRUE
+      ),
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+
+  labs(
+    x = "Vapor Pressure Deficit (kPa)",
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+
+  theme_minimal(
+    base_size = 14
+  ) +
+
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## 11.4 Transpiration versus VPD
+
+```{r the-spearman-tr-vpd}
+spearman_tr <- greenhouse_data %>%
+  group_by(
+    species_facet,
+    treatment
+  ) %>%
+  summarise(
+    rho = cor(
+      transpiration_rate,
+      mean_vpd,
+      method = "spearman",
+      use = "complete.obs"
+    ),
+
+    p_value = cor.test(
+      transpiration_rate,
+      mean_vpd,
+      method = "spearman",
+      exact = FALSE
+    )$p.value,
+
+    .groups = "drop"
+  )
+
+spearman_tr
+```
+
+```{r the-tr-vpd-figure}
+label_df <- spearman_tr %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          mean_vpd,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          mean_vpd,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.02 *
+      (x_max - x_min),
+
+    y_pos =
+      case_when(
+        treatment == "control" ~ 280,
+        treatment == "drought" ~ 250
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho, 2)
+      )
+  )
+
+ggplot(
+  greenhouse_data,
+  aes(
+    x = mean_vpd,
+    y = transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.2,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_df,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = "Vapor Pressure Deficit (kPa)",
+    y = "Transpiration Rate (g day⁻¹)"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 300)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+# 12. Solar radiation relationships
+
+```{r the-radiation-normality}
+radiation <- radiation_data$radiation_w_m2
+
+set.seed(123)
+
+radiation_sample <- sample(
+  radiation,
+  min(
+    5000,
+    length(radiation)
+  )
+)
+
+shapiro.test(
+  radiation_sample
+)
+
+shapiro.test(
+  log(
+    radiation_sample + 1
+  )
+)
+
+shapiro.test(
+  1 / (
+    radiation_sample + 1
+  )
+)
+
+shapiro.test(
+  sqrt(
+    radiation_sample
+  )
+)
+```
+
+## gs and TR versus solar radiation
+
+```{r the-spearman-radiation}
+# Prepare radiation data
+radiation_for_join <- radiation_data %>%
+  dplyr::select(
+    time,
+    radiation_w_m2
+  ) %>%
+  dplyr::rename(
+    daily_avg_radiation = radiation_w_m2
+  ) %>%
+  dplyr::mutate(
+    time = as.POSIXct(time)
+  )
+
+
+# Make sure greenhouse datetime is POSIXct
+greenhouse_data <- greenhouse_data %>%
+  dplyr::mutate(
+    datetime = as.POSIXct(datetime)
+  )
+
+
+# Match each greenhouse measurement to the nearest
+# radiation measurement
+greenhouse_data <- greenhouse_data %>%
+  fuzzyjoin::difference_left_join(
+    radiation_for_join,
+    by = c(
+      "datetime" = "time"
+    ),
+    max_dist = 15 * 60,
+    distance_col = "radiation_time_difference"
+  ) %>%
+  dplyr::group_by(
+    date,
+    species,
+    individual,
+    treatment
+  ) %>%
+  dplyr::slice_min(
+    abs(radiation_time_difference),
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(
+    -time,
+    -radiation_time_difference
+  )
+
+
+# Check radiation matching
+greenhouse_data %>%
+  dplyr::summarise(
+    n = dplyr::n(),
+    n_radiation = sum(!is.na(daily_avg_radiation))
+  )
+spearman_rad <- greenhouse_data %>%
+  dplyr::group_by(
+    species_facet,
+    treatment
+  ) %>%
+  dplyr::summarise(
+
+    n_TR = sum(
+      complete.cases(
+        transpiration_rate,
+        daily_avg_radiation
+      )
+    ),
+
+    rho_TR = if (
+      n_TR >= 3
+    ) {
+      cor(
+        transpiration_rate[
+          complete.cases(
+            transpiration_rate,
+            daily_avg_radiation
+          )
+        ],
+        daily_avg_radiation[
+          complete.cases(
+            transpiration_rate,
+            daily_avg_radiation
+          )
+        ],
+        method = "spearman"
+      )
+    } else {
+      NA_real_
+    },
+
+    p_TR = if (
+      n_TR >= 3
+    ) {
+      cor.test(
+        transpiration_rate[
+          complete.cases(
+            transpiration_rate,
+            daily_avg_radiation
+          )
+        ],
+        daily_avg_radiation[
+          complete.cases(
+            transpiration_rate,
+            daily_avg_radiation
+          )
+        ],
+        method = "spearman",
+        exact = FALSE
+      )$p.value
+    } else {
+      NA_real_
+    },
+
+    n_gs = sum(
+      complete.cases(
+        mean_gs,
+        daily_avg_radiation
+      )
+    ),
+
+    rho_gs = if (
+      n_gs >= 3
+    ) {
+      cor(
+        mean_gs[
+          complete.cases(
+            mean_gs,
+            daily_avg_radiation
+          )
+        ],
+        daily_avg_radiation[
+          complete.cases(
+            mean_gs,
+            daily_avg_radiation
+          )
+        ],
+        method = "spearman"
+      )
+    } else {
+      NA_real_
+    },
+
+    p_gs = if (
+      n_gs >= 3
+    ) {
+      cor.test(
+        mean_gs[
+          complete.cases(
+            mean_gs,
+            daily_avg_radiation
+          )
+        ],
+        daily_avg_radiation[
+          complete.cases(
+            mean_gs,
+            daily_avg_radiation
+          )
+        ],
+        method = "spearman",
+        exact = FALSE
+      )$p.value
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  )
+
+spearman_rad
+```
+
+```{r the-radiation-labels}
+label_TR <- spearman_rad %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        y_max = max(
+          transpiration_rate,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.03 *
+      (x_max - x_min),
+
+    y_pos =
+      ifelse(
+        treatment == "control",
+        280,
+        240
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho_TR, 2)
+      )
+  )
+
+label_gs <- spearman_rad %>%
+  left_join(
+    greenhouse_data %>%
+      group_by(species_facet) %>%
+      summarise(
+        x_min = min(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        x_max = max(
+          daily_avg_radiation,
+          na.rm = TRUE
+        ),
+        y_max = max(
+          mean_gs,
+          na.rm = TRUE
+        ),
+        .groups = "drop"
+      ),
+    by = "species_facet"
+  ) %>%
+  mutate(
+    x_pos =
+      x_min +
+      0.03 *
+      (x_max - x_min),
+
+    y_pos =
+      ifelse(
+        treatment == "control",
+        y_max * 0.9,
+        y_max * 0.8
+      ),
+
+    label =
+      paste0(
+        "ρ = ",
+        round(rho_gs, 2)
+      )
+  )
+```
+
+```{r the-radiation-tr-figure}
+ggplot(
+  greenhouse_data,
+  aes(
+    daily_avg_radiation,
+    transpiration_rate,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.25,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_TR,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = expression(
+      "Daily average solar radiation (W m"^{-2}*")"
+    ),
+    y = "Transpiration rate (g day⁻¹)"
+  ) +
+  coord_cartesian(
+    ylim = c(0, 300)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+```{r the-radiation-gs-figure}
+ggplot(
+  greenhouse_data,
+  aes(
+    daily_avg_radiation,
+    mean_gs,
+    color = treatment
+  )
+) +
+  geom_point(
+    alpha = 0.25,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "lm",
+    se = TRUE,
+    linewidth = 0.8
+  ) +
+  geom_text(
+    data = label_gs,
+    aes(
+      x = x_pos,
+      y = y_pos,
+      label = label,
+      color = treatment
+    ),
+    inherit.aes = FALSE,
+    hjust = 0,
+    size = 4
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_color_manual(
+    name = "Treatment",
+    values = c(
+      control = "steelblue",
+      drought = "red"
+    ),
+    labels = c(
+      control = "Control",
+      drought = "Drought"
+    )
+  ) +
+  labs(
+    x = expression(
+      "Daily average solar radiation (W m"^{-2}*")"
+    ),
+    y = expression(
+      g[s] ~ "(mmol m"^{-2} ~ "s"^{-1}*")"
+    )
+  ) +
+  coord_cartesian(
+    ylim = c(0, 600)
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "top",
+    strip.text = element_text(
+      face = "italic"
+    )
+  )
+```
+
+## Environmental predictors of gs and transpiration
+
+```{r the-environmental-glms}
+gs_model <- glm(
+  mean_gs ~
+    mean_vpd +
+    daily_avg_radiation +
+    species_facet *
+    treatment,
+  data = greenhouse_data,
+  family = gaussian()
+)
+
+summary(gs_model)
+
+tidy(
+  gs_model,
+  conf.int = TRUE
+)
+```
+
+```{r the-transpiration-glm}
+tr_glm <- glm(
+  transpiration_rate ~
+    mean_vpd +
+    daily_avg_radiation +
+    species_facet *
+    treatment,
+  data = greenhouse_data,
+  family = gaussian()
+)
+
+summary(tr_glm)
+
+tidy(
+  tr_glm,
+  conf.int = TRUE
+)
+```
+
+# 13. FTSW decay constants
+
+## 13.1 Normality
+
+```{r the-ftsw-normality}
+drought_data <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  )
+
+shapiro_results <- drought_data %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_raw =
+      shapiro.test(ftsw)$p.value,
+
+    shapiro_log =
+      shapiro.test(
+        log(ftsw + 0.001)
+      )$p.value,
+
+    shapiro_sqrt =
+      shapiro.test(
+        sqrt(ftsw)
+      )$p.value,
+
+    shapiro_recip =
+      shapiro.test(
+        1 / (ftsw + 0.001)
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+shapiro_results
+```
+
+## 13.2 Species-specific decay models
+
+```{r the-ftsw-nls}
+ftsw_models <- greenhouse_data %>%
+  dplyr::filter(
+    !is.na(ftsw),
+    !is.na(day_num)
+  ) %>%
+  dplyr::group_by(
+    species
+  ) %>%
+  dplyr::group_modify(
+    ~ {
+
+      model <- nls(
+        ftsw ~ exp(-k * day_num),
+        data = .x,
+        start = list(
+          k = 0.1
+        )
+      )
+
+      tibble::tibble(
+        model = list(model)
+      )
+    }
+  ) %>%
+  dplyr::ungroup()
+
+steepness <- ftsw_models %>%
+  dplyr::mutate(
+    params = purrr::map(
+      model,
+      broom::tidy
+    )
+  ) %>%
+  tidyr::unnest(
+    params
+  ) %>%
+  dplyr::filter(
+    term == "k"
+  ) %>%
+  dplyr::select(
+    species,
+    estimate,
+    std.error,
+    statistic,
+    p.value
+  )
+
+steepness
+```
+
+## 13.3 Pairwise comparisons of k
+
+```{r the-pairwise-k}
+pairs_k <- expand.grid(
+  species1 = steepness$species,
+  species2 = steepness$species,
+  stringsAsFactors = FALSE
+) %>%
+  dplyr::filter(
+    species1 != species2
+  )
+
+k_pairwise_results <- pairs_k %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    
+    k1 = steepness$estimate[
+      match(species1, steepness$species)
+    ],
+    
+    se1 = steepness$std.error[
+      match(species1, steepness$species)
+    ],
+    
+    k2 = steepness$estimate[
+      match(species2, steepness$species)
+    ],
+    
+    se2 = steepness$std.error[
+      match(species2, steepness$species)
+    ],
+    
+    z = (k1 - k2) /
+      sqrt(se1^2 + se2^2),
+    
+    p.value = 2 * (
+      1 - pnorm(abs(z))
+    )
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(
+    species1,
+    species2,
+    z,
+    p.value
+  ) %>%
+  dplyr::mutate(
+    p_adj_bonferroni = p.adjust(
+      p.value,
+      method = "bonferroni"
+    )
+  )
+
+k_pairwise_results
+```
+
+## 13.4 FTSW decline figure
+
+**This is the section where your previous `ftsw_labels not found` error occurred. Make sure the label object is created before the plot.**
+
+```{r the-ftsw-labels}
+ftsw_labels <- steepness %>%
+  mutate(
+    species_facet =
+      str_to_sentence(
+        species
+      ),
+
+    label =
+      paste0(
+        "italic(k) == ",
+        round(
+          estimate,
+          3
+        )
+      ),
+
+    y_pos = 0.375
+  )
+
+ftsw_labels
+```
+
+```{r the-ftsw-decay-figure}
+ggplot(
+  ftsw_summary,
+  aes(
+    x = date,
+    y = mean_ftsw
+  )
+) +
+  geom_point(
+    size = 3
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_ftsw - se_ftsw,
+      ymax = mean_ftsw + se_ftsw
+    ),
+    width = 0.2
+  ) +
+  geom_line(
+    aes(group = 1),
+    linewidth = 1
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  geom_text(
+    data = ftsw_labels,
+    aes(
+      x = min(
+        ftsw_summary$date,
+        na.rm = TRUE
+      ),
+      y = y_pos,
+      label = label
+    ),
+    parse = TRUE,
+    hjust = 0,
+    size = 4
+  ) +
+  scale_x_date(
+    date_breaks = "1 day",
+    date_labels = "%d/%m"
+  ) +
+  labs(
+    x = "Date",
+    y = "FTSW"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(
+      face = "italic"
+    ),
+    axis.text.x = element_text(
+      angle = 90,
+      vjust = 0.5,
+      hjust = 1
+    ),
+    axis.line = element_line(
+      color = "black"
+    ),
+    axis.ticks = element_line(
+      color = "black"
+    )
+  )
+```
+
+# 14. FTSW thresholds
+
+## 14.1 Segmented-regression function
+
+```{r the-ftsw-threshold-function}
+calculate_ftsw_tcrit <- function(
+    df,
+    ntr_col = "NTR_max"
+) {
+
+  df <- df %>%
+    filter(
+      !is.na(
+        .data[[ntr_col]]
+      ),
+      !is.na(ftsw)
+    )
+
+  if (
+    nrow(df) == 0
+  ) {
+    return(
+      data.frame(
+        FTSW_tcrit = NA_real_
+      )
+    )
+  }
+
+  lm_fit <- lm(
+    as.formula(
+      paste(
+        ntr_col,
+        "~ ftsw"
+      )
+    ),
+    data = df
+  )
+
+  seg_fit <- try(
+    segmented(
+      lm_fit,
+      seg.Z = ~ ftsw,
+      psi = 0.5
+    ),
+    silent = TRUE
+  )
+
+  if (
+    inherits(
+      seg_fit,
+      "try-error"
+    )
+  ) {
+    return(
+      data.frame(
+        FTSW_tcrit = NA_real_
+      )
+    )
+  }
+
+  data.frame(
+    FTSW_tcrit =
+      seg_fit$psi[2]
+  )
+}
+```
+
+# 15. Transpiration-based FTSWt
+
+```{r the-ntr}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  mutate(
+    NTR_max =
+      transpiration_rate /
+      max(
+        transpiration_rate,
+        na.rm = TRUE
+      )
+  ) %>%
+  ungroup()
+```
+
+```{r the-ntr-summary}
+ntr_summary <- greenhouse_data %>%
+  group_by(
+    species,
+    treatment,
+    ftsw
+  ) %>%
+  summarise(
+    mean_NTR =
+      mean(
+        NTR_max,
+        na.rm = TRUE
+      ),
+    .groups = "drop"
+  )
+
+ggplot(
+  ntr_summary,
+  aes(
+    x = ftsw,
+    y = mean_NTR,
+    color = treatment
+  )
+) +
+  geom_line(
+    linewidth = 1.2
+  ) +
+  geom_point(size = 2) +
+  facet_wrap(
+    ~ species,
+    scales = "free_y"
+  ) +
+  labs(
+    x = "Fraction of Transpirable Soil Water (FTSW)",
+    y = "Normalized Transpiration Rate (NTR)",
+    color = "Treatment"
+  ) +
+  theme_minimal(base_size = 14)
+```
+
+## Individual FTSWt
+
+```{r the-tr-ftsw-threshold}
+ftsw_tcrit_indiv <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  ) %>%
+  group_by(
+    species_facet =
+      str_to_sentence(species),
+    individual
+  ) %>%
+  group_modify(
+    ~ calculate_ftsw_tcrit(.x)
+  ) %>%
+  ungroup()
+
+ftsw_tcrit_indiv
+```
+
+## Species means
+
+```{r the-tr-ftsw-means}
+ftsw_mean <- ftsw_tcrit_indiv %>%
+  filter(
+    !is.na(FTSW_tcrit),
+    FTSW_tcrit > 0.10,
+    FTSW_tcrit < 0.90
+  ) %>%
+  group_by(
+    species_facet
+  ) %>%
+  summarise(
+    FTSW_tcrit_mean =
+      mean(
+        FTSW_tcrit,
+        na.rm = TRUE
+      ),
+
+    sd_FTSWt =
+      sd(
+        FTSW_tcrit,
+        na.rm = TRUE
+      ),
+
+    n = n(),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    type = "FTSWt"
+  )
+
+ftsw_mean
+```
+
+## Transpiration-based FTSWt figure
+
+```{r the-tr-ftsw-figure}
+plot_lines_tr <- ftsw_mean %>%
+  rowwise() %>%
+  mutate(
+    ftsw_values =
+      list(
+        seq(
+          1,
+          0,
+          length.out = 200
+        )
+      ),
+
+    NTR_line =
+      list({
+
+        FTSW_crit <-
+          FTSW_tcrit_mean
+
+        x <-
+          seq(
+            1,
+            0,
+            length.out = 200
+          )
+
+        slope_after <-
+          -1 / FTSW_crit
+
+        y <-
+          ifelse(
+            x >= FTSW_crit,
+            1,
+            1 +
+              slope_after *
+              (
+                FTSW_crit - x
+              )
+          )
+
+        y[y < 0] <- 0
+
+        y
+      })
+  ) %>%
+  unnest(
+    c(
+      ftsw_values,
+      NTR_line
+    )
+  )
+
+ggplot() +
+  geom_point(
+    data =
+      greenhouse_data %>%
+      filter(
+        treatment == "drought"
+      ),
+    aes(
+      x = ftsw,
+      y = NTR_max
+    ),
+    alpha = 0.6,
+    size = 2
+  ) +
+  geom_line(
+    data = plot_lines_tr,
+    aes(
+      x = ftsw_values,
+      y = NTR_line
+    ),
+    linewidth = 1.2
+  ) +
+  geom_vline(
+    data = ftsw_mean,
+    aes(
+      xintercept =
+        FTSW_tcrit_mean,
+      linetype = type
+    ),
+    linewidth = 0.8
+  ) +
+  scale_linetype_manual(
+    name = "",
+    values = c(
+      FTSWt = "dashed"
+    )
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_reverse() +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "FTSW",
+    y = "NTR"
+  )
+```
+
+## Statistical comparison
+
+```{r the-tr-ftsw-stats}
+kruskal_ftsw_tr <-
+  kruskal.test(
+    FTSW_tcrit ~ species_facet,
+    data = ftsw_tcrit_indiv
+  )
+
+kruskal_ftsw_tr
+```
+
+```{r the-tr-ftsw-dunn}
+dunn_ftsw_tr <-
+  dunnTest(
+    FTSW_tcrit ~ species_facet,
+    data = ftsw_tcrit_indiv,
+    method = "bonferroni"
+  )
+
+dunn_ftsw_tr
+```
+
+# 16. Stomatal-conductance-based FTSWt
+
+```{r the-ngs}
+greenhouse_data <- greenhouse_data %>%
+  group_by(
+    species,
+    individual
+  ) %>%
+  mutate(
+    Ngs_max =
+      mean_gs /
+      max(
+        mean_gs,
+        na.rm = TRUE
+      )
+  ) %>%
+  ungroup()
+```
+
+```{r the-gs-threshold-function}
+calculate_gs_tcrit <- function(
+    df,
+    ntr_col = "Ngs_max"
+) {
+
+  df <- df %>%
+    filter(
+      !is.na(
+        .data[[ntr_col]]
+      ),
+      !is.na(ftsw)
+    )
+
+  if (
+    nrow(df) == 0
+  ) {
+    return(
+      data.frame(
+        gs_tcrit = NA_real_
+      )
+    )
+  }
+
+  lm_fit <- lm(
+    as.formula(
+      paste(
+        ntr_col,
+        "~ ftsw"
+      )
+    ),
+    data = df
+  )
+
+  seg_fit <- try(
+    segmented(
+      lm_fit,
+      seg.Z = ~ ftsw,
+      psi = 0.5
+    ),
+    silent = TRUE
+  )
+
+  if (
+    inherits(
+      seg_fit,
+      "try-error"
+    )
+  ) {
+    return(
+      data.frame(
+        gs_tcrit = NA_real_
+      )
+    )
+  }
+
+  data.frame(
+    gs_tcrit =
+      seg_fit$psi[2]
+  )
+}
+```
+
+```{r the-gs-ftsw-threshold}
+gs_tcrit_indiv <- greenhouse_data %>%
+  filter(
+    treatment == "drought"
+  ) %>%
+  group_by(
+    species,
+    individual
+  ) %>%
+  group_modify(
+    ~ calculate_gs_tcrit(
+      .x,
+      ntr_col = "Ngs_max"
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    species_facet =
+      str_to_sentence(species)
+  )
+
+gs_tcrit_indiv
+```
+
+```{r the-gs-ftsw-means}
+gs_mean <- gs_tcrit_indiv %>%
+  filter(
+    !is.na(gs_tcrit),
+    gs_tcrit > 0.10,
+    gs_tcrit < 0.90
+  ) %>%
+  group_by(
+    species_facet
+  ) %>%
+  summarise(
+    gs_tcrit_mean =
+      mean(
+        gs_tcrit,
+        na.rm = TRUE
+      ),
+
+    sd_gs =
+      sd(
+        gs_tcrit,
+        na.rm = TRUE
+      ),
+
+    n = n(),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    type = "gs_tcrit"
+  )
+
+gs_mean
+```
+
+```{r the-gs-ftsw-figure}
+plot_lines_gs <- gs_mean %>%
+  rowwise() %>%
+  mutate(
+    ftsw_values =
+      list(
+        seq(
+          1,
+          0,
+          length.out = 200
+        )
+      ),
+
+    Ngs_line =
+      list({
+
+        gs_crit <-
+          gs_tcrit_mean
+
+        x <-
+          seq(
+            1,
+            0,
+            length.out = 200
+          )
+
+        slope_after <-
+          -1 / gs_crit
+
+        y <-
+          ifelse(
+            x >= gs_crit,
+            1,
+            1 +
+              slope_after *
+              (
+                gs_crit - x
+              )
+          )
+
+        y[y < 0] <- 0
+
+        y
+      })
+  ) %>%
+  unnest(
+    c(
+      ftsw_values,
+      Ngs_line
+    )
+  )
+
+ggplot() +
+  geom_point(
+    data =
+      greenhouse_data %>%
+      filter(
+        treatment == "drought"
+      ),
+    aes(
+      x = ftsw,
+      y = Ngs_max
+    ),
+    alpha = 0.6,
+    size = 2
+  ) +
+  geom_line(
+    data = plot_lines_gs,
+    aes(
+      x = ftsw_values,
+      y = Ngs_line
+    ),
+    linewidth = 1.2
+  ) +
+  geom_vline(
+    data = gs_mean,
+    aes(
+      xintercept =
+        gs_tcrit_mean,
+      linetype = type
+    ),
+    linewidth = 0.8
+  ) +
+  scale_linetype_manual(
+    name = "",
+    values = c(
+      gs_tcrit = "dashed"
+    ),
+    labels = c(
+      gs_tcrit = "FTSWt"
+    )
+  ) +
+  facet_wrap(
+    ~ species_facet,
+    scales = "free"
+  ) +
+  scale_x_reverse() +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  ) +
+  labs(
+    x = "FTSW",
+    y = "Ngs"
+  )
+```
+
+## Statistical comparison
+
+```{r the-gs-ftsw-stats}
+kruskal.test(
+  gs_tcrit ~ species_facet,
+  data = gs_tcrit_indiv
+)
+
+dunnTest(
+  gs_tcrit ~ species_facet,
+  data = gs_tcrit_indiv,
+  method = "bonferroni"
+)
+```
+
+# 17. Biomass allocation
+
+## 17.1 Import biomass data
+
+```{r the-biomass-import}
+biomass_final <- read_csv2(
+  "biomass_final.csv"
+) %>%
+  mutate(
+    `leaf mass` =
+      as.numeric(
+        str_replace(
+          `leaf mass`,
+          ",",
+          "."
+        )
+      ),
+
+    `stem mass` =
+      as.numeric(
+        str_replace(
+          `stem mass`,
+          ",",
+          "."
+        )
+      ),
+
+    `root mass` =
+      as.numeric(
+        str_replace(
+          `root mass`,
+          ",",
+          "."
+        )
+      )
+  )
+```
+
+## 17.2 Biomass ratios
+
+```{r the-biomass-processing}
+biomass_processed <- biomass_final %>%
+  mutate(
+    total_biomass =
+      `leaf mass` +
+      `stem mass` +
+      `root mass`,
+
+    leaf_ratio =
+      `leaf mass` /
+      total_biomass,
+
+    stem_ratio =
+      `stem mass` /
+      total_biomass,
+
+    root_ratio =
+      `root mass` /
+      total_biomass,
+
+    leaf_pct =
+      leaf_ratio * 100,
+
+    stem_pct =
+      stem_ratio * 100,
+
+    root_pct =
+      root_ratio * 100,
+
+    shoot_mass =
+      `stem mass` +
+      `leaf mass`,
+
+    root_shoot_ratio =
+      `root mass` /
+      shoot_mass
+  )
+```
+
+## 17.3 Normality
+
+```{r the-biomass-normality}
+normality_tests <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    shapiro_leaf =
+      shapiro.test(
+        leaf_ratio
+      )$p.value,
+
+    shapiro_stem =
+      shapiro.test(
+        stem_ratio
+      )$p.value,
+
+    shapiro_root =
+      shapiro.test(
+        root_ratio
+      )$p.value,
+
+    shapiro_RS =
+      shapiro.test(
+        root_shoot_ratio
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+normality_tests
+```
+
+## 17.4 Dry-weight allocation
+
+```{r the-biomass-summary}
+biomass_summary <- biomass_processed %>%
+  group_by(
+    species,
+    treatment
+  ) %>%
+  summarise(
+    leaf_pct =
+      mean(
+        leaf_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    stem_pct =
+      mean(
+        stem_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    root_pct =
+      mean(
+        root_ratio,
+        na.rm = TRUE
+      ) * 100,
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    species_facet =
+      str_to_sentence(species),
+
+    treatment =
+      str_to_sentence(treatment)
+  ) %>%
+  pivot_longer(
+    cols = c(
+      root_pct,
+      stem_pct,
+      leaf_pct
+    ),
+    names_to = "organ",
+    values_to = "percent"
+  ) %>%
+  mutate(
+    organ =
+      factor(
+        organ,
+        levels = c(
+          "root_pct",
+          "stem_pct",
+          "leaf_pct"
+        )
+      )
+  )
+
+ggplot(
+  biomass_summary,
+  aes(
+    x = treatment,
+    y = percent,
+    fill = organ
+  )
+) +
+  geom_bar(
+    stat = "identity",
+    position = "stack",
+    color = "black",
+    width = 0.6
+  ) +
+  facet_wrap(
+    ~ species_facet
+  ) +
+  scale_fill_grey(
+    start = 0.3,
+    end = 0.8,
+    labels = c(
+      "Root",
+      "Stem",
+      "Leaf"
+    ),
+    name = "Organ"
+  ) +
+  labs(
+    x = "Treatment",
+    y = "Dry weight allocation (%)"
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    strip.background =
+      element_blank(),
+    strip.text =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+## 17.5 Species and treatment effects
+
+```{r the-biomass-species-tests}
+allocation_species_control <- list(
+  root =
+    kruskal.test(
+      root_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    ),
+
+  stem =
+    kruskal.test(
+      stem_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    ),
+
+  leaf =
+    kruskal.test(
+      leaf_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "control"
+        )
+    )
+)
+
+allocation_species_drought <- list(
+  root =
+    kruskal.test(
+      root_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    ),
+
+  stem =
+    kruskal.test(
+      stem_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    ),
+
+  leaf =
+    kruskal.test(
+      leaf_ratio ~ species,
+      data =
+        filter(
+          biomass_processed,
+          treatment == "drought"
+        )
+    )
+)
+
+allocation_species_control
+allocation_species_drought
+```
+
+```{r the-biomass-treatment-tests}
+allocation_tests <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    root_p =
+      wilcox.test(
+        root_ratio ~ treatment
+      )$p.value,
+
+    stem_p =
+      wilcox.test(
+        stem_ratio ~ treatment
+      )$p.value,
+
+    leaf_p =
+      wilcox.test(
+        leaf_ratio ~ treatment
+      )$p.value,
+
+    .groups = "drop"
+  )
+
+allocation_tests
+```
+
+# 18. Root-to-shoot ratio
+
+```{r the-root-shoot-summary}
+r_s_summary <- biomass_processed %>%
+  mutate(
+    species_plot =
+      str_to_sentence(species)
+  ) %>%
+  group_by(
+    species_plot,
+    treatment
+  ) %>%
+  summarise(
+    mean_RS =
+      mean(
+        root_shoot_ratio,
+        na.rm = TRUE
+      ),
+
+    se_RS =
+      sd(
+        root_shoot_ratio,
+        na.rm = TRUE
+      ) / sqrt(n()),
+
+    .groups = "drop"
+  )
+
+ggplot(
+  r_s_summary,
+  aes(
+    x = species_plot,
+    y = mean_RS,
+    fill = treatment
+  )
+) +
+  geom_bar(
+    stat = "identity",
+    position =
+      position_dodge(
+        width = 0.7
+      ),
+    width = 0.6,
+    color = "black"
+  ) +
+  geom_errorbar(
+    aes(
+      ymin = mean_RS - se_RS,
+      ymax = mean_RS + se_RS
+    ),
+    width = 0.2,
+    position =
+      position_dodge(
+        width = 0.7
+      )
+  ) +
+  scale_fill_grey(
+    start = 0.8,
+    end = 0.3,
+    name = "Treatment",
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  labs(
+    x = "Species",
+    y = "Root-to-shoot ratio"
+  ) +
+  theme_classic(
+    base_size = 14
+  ) +
+  theme(
+    axis.text.x =
+      element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+```{r the-root-shoot-treatment}
+r_s_wilcox_treatment <- biomass_processed %>%
+  group_by(species) %>%
+  summarise(
+    wilcox_p =
+      wilcox.test(
+        root_shoot_ratio ~ treatment
+      )$p.value,
+    .groups = "drop"
+  )
+
+r_s_wilcox_treatment
+```
+
+```{r the-root-shoot-species}
+rs_species_control <-
+  kruskal.test(
+    root_shoot_ratio ~ species,
+    data =
+      filter(
+        biomass_processed,
+        treatment == "control"
+      )
+  )
+
+rs_species_drought <-
+  kruskal.test(
+    root_shoot_ratio ~ species,
+    data =
+      filter(
+        biomass_processed,
+        treatment == "drought"
+      )
+  )
+
+rs_species_control
+rs_species_drought
+```
+
+# 19. Water requirement
+
+## 19.1 Individual transpiration metrics
+
+```{r the-transpiration-metrics}
+tr_metrics <- greenhouse_data %>%
+  arrange(
+    species,
+    individual,
+    date
+  ) %>%
+  group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  summarise(
+    TRi =
+      first(
+        transpiration_rate
+      ),
+
+    TRf =
+      last(
+        transpiration_rate
+      ),
+
+    TRt =
+      sum(
+        transpiration_rate,
+        na.rm = TRUE
+      ),
+
+    duration_days =
+      n_distinct(date),
+
+    WC =
+      TRt /
+      duration_days,
+
+    .groups = "drop"
+  )
+
+tr_metrics
+```
+
+## 19.2 Water requirement
+
+```{r the-water-requirement}
+biomass_total <- biomass_final %>%
+  dplyr::mutate(
+    total_dry_mass =
+      `leaf mass` +
+      `stem mass` +
+      `root mass`
+  ) %>%
+  dplyr::select(
+    species,
+    individual,
+    treatment,
+    total_dry_mass
+  )
+
+water_use <- tr_metrics %>%
+  dplyr::left_join(
+    biomass_total,
+    by = c(
+      "species",
+      "individual",
+      "treatment"
+    )
+  ) %>%
+  dplyr::mutate(
+    WR = TRt / total_dry_mass
+  )
+
+water_use_stats <- water_use %>%
+  dplyr::group_by(
+    species,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    
+    TRi_mean = mean(
+      TRi,
+      na.rm = TRUE
+    ),
+    
+    TRi_sd = sd(
+      TRi,
+      na.rm = TRUE
+    ),
+    
+    TRf_mean = mean(
+      TRf,
+      na.rm = TRUE
+    ),
+    
+    TRf_sd = sd(
+      TRf,
+      na.rm = TRUE
+    ),
+    
+    TRt_mean = mean(
+      TRt,
+      na.rm = TRUE
+    ),
+    
+    TRt_sd = sd(
+      TRt,
+      na.rm = TRUE
+    ),
+    
+    WC_mean = mean(
+      WC,
+      na.rm = TRUE
+    ),
+    
+    WC_sd = sd(
+      WC,
+      na.rm = TRUE
+    ),
+    
+    WR_mean = mean(
+      WR,
+      na.rm = TRUE
+    ),
+    
+    WR_sd = sd(
+      WR,
+      na.rm = TRUE
+    ),
+    
+    n = dplyr::n(),
+    
+    .groups = "drop"
+  )
+
+water_use_stats
+```
+
+## 19.3 Water requirement per individual
+
+```{r the-water-individual}
+water_metrics_individual <- greenhouse_data %>%
+  dplyr::group_by(
+    species,
+    individual,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    TRt = sum(
+      transpiration_rate,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  dplyr::left_join(
+    biomass_final %>%
+      dplyr::mutate(
+        total_dry_mass =
+          `leaf mass` +
+          `stem mass` +
+          `root mass`
+      ) %>%
+      dplyr::select(
+        species,
+        individual,
+        treatment,
+        total_dry_mass
+      ),
+    by = c(
+      "species",
+      "individual",
+      "treatment"
+    )
+  ) %>%
+  dplyr::mutate(
+    WR = TRt / total_dry_mass,
+    species_plot = stringr::str_to_sentence(species)
+  )
+```
+
+## 19.4 Water requirement figure
+
+```{r the-water-requirement-figure}
+dodge <-
+  ggplot2::position_dodge(
+    width = 0.6
+  )
+
+ggplot2::ggplot(
+  water_metrics_individual,
+  ggplot2::aes(
+    x = species_plot,
+    y = WR,
+    fill = treatment
+  )
+) +
+  ggplot2::geom_boxplot(
+    width = 0.6,
+    color = "black",
+    outlier.shape = 21,
+    position = dodge
+  ) +
+  ggplot2::stat_summary(
+    ggplot2::aes(
+      group = treatment
+    ),
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3,
+    color = "black",
+    fill = "white",
+    position = dodge
+  ) +
+  ggplot2::scale_fill_grey(
+    start = 0.8,
+    end = 0.3,
+    name = "Treatment",
+    labels = c(
+      "Control",
+      "Drought"
+    )
+  ) +
+  ggplot2::labs(
+    x = "Species",
+    y = expression(
+      "Water requirement (g H"[2] *
+        "O g"^{-1} *
+        " DW)"
+    )
+  ) +
+  ggplot2::theme_classic(
+    base_size = 14
+  ) +
+  ggplot2::theme(
+    axis.text.x =
+      ggplot2::element_text(
+        face = "italic"
+      ),
+    legend.position = "top"
+  )
+```
+
+## 19.5 Water requirement statistical tests
+
+```{r the-water-treatment-tests}
+within_species_tests <-
+  water_metrics_individual %>%
+  dplyr::group_by(species) %>%
+  dplyr::summarise(
+    wilcox_p =
+      stats::wilcox.test(
+        WR ~ treatment
+      )$p.value,
+    .groups = "drop"
+  )
+
+within_species_tests
+```
+
+```{r the-water-species-tests}
+control_species_test <-
+  water_metrics_individual %>%
+  dplyr::filter(
+    treatment == "control"
+  ) %>%
+  dplyr::summarise(
+    kruskal_p =
+      stats::kruskal.test(
+        WR ~ species
+      )$p.value
+  )
+
+drought_species_test <-
+  water_metrics_individual %>%
+  dplyr::filter(
+    treatment == "drought"
+  ) %>%
+  dplyr::summarise(
+    kruskal_p =
+      stats::kruskal.test(
+        WR ~ species
+      )$p.value
+  )
+
+control_species_test
+drought_species_test
+```
+
+```{r run-water-dunn}
+dunn_control <-
+  FSA::dunnTest(
+    WR ~ species,
+    data =
+      dplyr::filter(
+        water_metrics_individual,
+        treatment == "control"
+      ),
+    method = "bonferroni"
+  )
+
+dunn_drought <-
+  FSA::dunnTest(
+    WR ~ species,
+    data =
+      dplyr::filter(
+        water_metrics_individual,
+        treatment == "drought"
+      ),
+    method = "bonferroni"
+  )
+
+dunn_control
+dunn_drought
+```
+
+# 20. Final water-requirement summary
+
+```{r the-water-summary}
+WR_summary <- water_metrics_individual %>%
+  dplyr::group_by(
+    species,
+    treatment
+  ) %>%
+  dplyr::summarise(
+    mean_WR =
+      mean(
+        WR,
+        na.rm = TRUE
+      ),
+
+    sd_WR =
+      sd(
+        WR,
+        na.rm = TRUE
+      ),
+
+    n = dplyr::n(),
+
+    .groups = "drop"
+  )
+
+WR_summary
+```
+
+# End of analysis
